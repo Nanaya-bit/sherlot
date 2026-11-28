@@ -1,0 +1,19 @@
+﻿[!] 找不到 Node.js，随包的运行时也不在。
+
+    这个文件夹里没有 runtime\node.exe。
+    多半是拷贝的时候只拷了代码，没带上运行时；
+    也可能拿到的本来就是源码目录，不是打好的便携包。
+
+    任选一条，都不用改任何设置：
+
+    1. 最省事：把完整包里的 runtime 文件夹整个拷到这里，
+       让本目录下出现 runtime\node.exe，再双击 start.bat。
+       （从微信 / 邮件收到的压缩包，解压后先看一眼有没有 runtime 目录。）
+
+    2. 手边没有完整包：去 https://nodejs.org/ 装 Node.js 18 或更新版。
+       装完重新双击 start.bat 就行，不用重启电脑。
+
+    3. 想做成绿色版带走：在装好 Node 的电脑上，把
+       C:\Program Files\nodejs\node.exe（装在别处就找对应的 node.exe）
+       复制到本目录的 runtime\ 里，这一份就变成免安装的了。
+       node.exe 是绿色文件，不写注册表，也不会和已装的 Node 打架。

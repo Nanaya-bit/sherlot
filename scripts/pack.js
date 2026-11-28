@@ -22,7 +22,7 @@ const NAME = `sherlot-${OS}-${ARCH}`;
 const DIST = path.join(ROOT, 'dist');
 const OUT = path.join(DIST, NAME);
 
-const COPY = ['server.js', 'package.json', 'README.md', 'Sherlot.vbs', 'make-shortcut.bat', 'start.bat', 'start.sh', 'start.command', 'start-lan.bat', 'start-demo.bat', 'start-demo.sh'];
+const COPY = ['server.js', 'package.json', 'README.md', 'Sherlot.vbs', 'make-shortcut.bat', 'no-node.txt', 'start.bat', 'start.sh', 'start.command', 'start-lan.bat', 'start-demo.bat', 'start-demo.sh'];
 const COPY_DIRS = ['lib', 'public', 'docs'];
 // 演示模式的两个脚本要跟着包走：路演用的就是它
 const COPY_FILES = ['scripts/demo.js', 'scripts/demo-seed.js', 'scripts/shortcut.js'];
@@ -72,12 +72,23 @@ function main() {
   }
 
   // 2. 运行时（这一份让目标机器不用装 Node）
-  const nodeBin = fs.realpathSync(process.execPath);
+  //
+  // 这一步值得一道护栏：漏了它，包表面完整，到别人机器上双击才报
+  // "找不到 Node"——那时候现场没有编译工具，也没法临时补。
+  // 所以拷完量一下大小，太小就当场报错，不产出一个跑不起来的包。
+  const bundled = path.join(ROOT, 'runtime', OS === 'win' ? 'node.exe' : 'node');
+  const nodeSrc = fs.existsSync(bundled) ? bundled : fs.realpathSync(process.execPath);
   const rtDir = path.join(OUT, 'runtime', OS === 'win' ? '' : 'bin');
   fs.mkdirSync(rtDir, { recursive: true });
   const rtName = OS === 'win' ? 'node.exe' : 'node';
-  fs.copyFileSync(nodeBin, path.join(rtDir, rtName));
-  if (OS !== 'win') fs.chmodSync(path.join(rtDir, rtName), 0o755);
+  const rtDst = path.join(rtDir, rtName);
+  fs.copyFileSync(nodeSrc, rtDst);
+  if (OS !== 'win') fs.chmodSync(rtDst, 0o755);
+  const rtSize = fs.statSync(rtDst).size;
+  if (rtSize < 20 * 1024 * 1024) {
+    throw new Error('运行时没拷全：' + rtDst + ' 只有 ' + rtSize + ' 字节（应大于 20MB），这个包到别人机器上跑不起来');
+  }
+  console.log('  Node   ' + rtName + '  ' + mb(rtSize) + '  取自 ' + (nodeSrc === bundled ? '仓库 runtime/' : '本机 node'));
   if (OS === 'mac' && /\/Cellar\/|\/homebrew\//i.test(nodeBin)) {
     console.log('  ! 这台 Mac 的 Node 来自 Homebrew，单独拷走可能缺它依赖的库。');
     console.log('    要给别的 Mac 用，建议改用官网 .pkg / tar.gz 里的 node 再打一次包。');
@@ -101,6 +112,7 @@ function main() {
     + '停止：' + (OS === 'win' ? '在应用窗口里 设置 → 退出程序；或关掉 start.bat 的窗口' : '在终端里按 Ctrl+C') + '\n\n'
     + '一开始没有地址栏、没有标签页，那是对了：它用的是 Edge / Chrome 的应用模式。\n'
     + '这个包里不含任何档案（data/ 没有打进来）。第一次运行会在本目录新建 data/。\n'
+    + '也不用装 Node：runtime\\ 里那份就是运行环境，和这个文件夹一起拷走即可。\n'
     + '没有配模型 Key 也能用：走本地推理，断网可演示。\n', 'utf8');
 
   // 5. 压 zip：用项目自带的极简 zip（lib/zip.js），不依赖 tar / zip 装没装

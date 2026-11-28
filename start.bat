@@ -20,10 +20,19 @@ if not defined NODE (
 )
 
 if not defined NODE (
+  rem Nothing to run with. The steps a person can actually follow live in
+  rem no-node.txt, and PowerShell prints them correctly: Write-Host goes
+  rem through UTF-16, so Chinese survives regardless of the console codepage.
+  rem Two ASCII lines stay as a fallback for locked-down machines where
+  rem PowerShell is missing or blocked.
   echo.
-  echo   [!] No Node.js found, and there is no bundled runtime\node.exe.
-  echo       Option 1: install Node 18 or newer   https://nodejs.org/
-  echo       Option 2: drop node.exe into the runtime\ folder next to this file.
+  echo   [!] Node.js not found, and there is no bundled runtime\node.exe.
+  powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-Content -LiteralPath '%~dp0no-node.txt' -Encoding UTF8 | Write-Host" 2>nul
+  if errorlevel 1 (
+    echo.
+    echo       Option 1: install Node 18 or newer   https://nodejs.org/
+    echo       Option 2: drop node.exe into the runtime\ folder next to this file.
+  )
   echo.
   pause
   exit /b 1

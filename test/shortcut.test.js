@@ -192,6 +192,38 @@ function main() {
   ok('make-shortcut.bat 调的是 scripts\\shortcut.js',
     fs.readFileSync(path.join(ROOT, 'make-shortcut.bat'), 'latin1').includes('scripts\\shortcut.js'));
 
+  /* ── ⑧ 没有 Node 的那台机器：不能只甩一句英文就结束 ──
+   * 真事：拷了一份源码目录到另一台电脑，点 start.bat 只看到
+   * "No Node.js found"，人愣在那儿不知道该干什么。现在这条分支会把
+   * no-node.txt 里的中文三步打出来（PowerShell 写控制台走 UTF-16，
+   * 不受控制台码页影响），英文两行留着给 PowerShell 被禁的机器。
+   */
+  const st = fs.readFileSync(path.join(ROOT, 'start.bat'), 'latin1');
+  const dm = fs.readFileSync(path.join(ROOT, 'start-demo.bat'), 'latin1');
+  ok('start.bat 先用随包的 runtime（不依赖目标机装没装 Node）',
+    /if exist "%~dp0runtime\\node\.exe" set "NODE=/.test(st));
+  ok('start.bat 缺 Node 时把 no-node.txt 打出来', /no-node\.txt/.test(st) && /Get-Content/.test(st));
+  ok('start.bat 还留着英文两行兜底（PowerShell 被禁的机器也有话说）',
+    /Option 1:/.test(st) && /Option 2:/.test(st));
+  ok('start-demo.bat 走同一套提示', /no-node\.txt/.test(dm) && /Option 1:/.test(dm));
+
+  const guideRaw = fs.readFileSync(path.join(ROOT, 'no-node.txt'));
+  ok('no-node.txt 是 UTF-8 带 BOM（PowerShell 读到才不会乱码）',
+    guideRaw[0] === 0xEF && guideRaw[1] === 0xBB && guideRaw[2] === 0xBF);
+  const guide = guideRaw.toString('utf8').replace(/^\uFEFF/, '');
+  ok('提示是中文的，不是又一句英文', /找不到 Node\.js/.test(guide));
+  ok('说清楚缺的是哪个文件', /runtime\\node\.exe/.test(guide));
+  ok('给了能照做的三条路（拷 runtime / 装 Node / 做成绿色版）',
+    /1\./.test(guide) && /2\./.test(guide) && /3\./.test(guide));
+  ok('提到官方下载地址与版本下限', guide.includes('nodejs.org') && guide.includes('18'));
+
+  const pk = fs.readFileSync(path.join(ROOT, 'scripts', 'pack.js'), 'utf8');
+  ok('打包会把 no-node.txt 一起带走', /'no-node\.txt'/.test(pk));
+  ok('打包优先用仓库里那份 runtime（手工验过的和发出去的同一个）',
+    /ROOT, 'runtime'/.test(pk));
+  ok('运行时拷不全就当场报错，不产出一个跑不起来的包',
+    /20 \* 1024 \* 1024/.test(pk) && /throw new Error/.test(pk));
+
   console.log('\n快捷方式：' + pass + ' 项通过，' + fail + ' 项失败');
   if (fail) process.exitCode = 1;
   try { fs.rmSync(DIR, { recursive: true, force: true }); } catch (e) { }
