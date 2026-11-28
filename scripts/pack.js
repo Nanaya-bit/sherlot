@@ -22,10 +22,10 @@ const NAME = `sherlot-${OS}-${ARCH}`;
 const DIST = path.join(ROOT, 'dist');
 const OUT = path.join(DIST, NAME);
 
-const COPY = ['server.js', 'package.json', 'README.md', 'Sherlot.vbs', 'start.bat', 'start.sh', 'start.command', 'start-lan.bat', 'start-demo.bat', 'start-demo.sh'];
+const COPY = ['server.js', 'package.json', 'README.md', 'Sherlot.vbs', 'make-shortcut.bat', 'start.bat', 'start.sh', 'start.command', 'start-lan.bat', 'start-demo.bat', 'start-demo.sh'];
 const COPY_DIRS = ['lib', 'public', 'docs'];
 // 演示模式的两个脚本要跟着包走：路演用的就是它
-const COPY_FILES = ['scripts/demo.js', 'scripts/demo-seed.js'];
+const COPY_FILES = ['scripts/demo.js', 'scripts/demo-seed.js', 'scripts/shortcut.js'];
 
 function rm(p) {
   try { fs.rmSync(p, { recursive: true, force: true }); } catch (_) { }
@@ -97,6 +97,7 @@ function main() {
     + '启动：' + first + '\n'
     + '演示：' + (OS === 'win' ? '双击 start-demo.bat' : './start-demo.sh') + '（虚构档案，不碰真档案，强制离线）\n'
     + '局域网：' + (OS === 'win' ? '双击 start-lan.bat' : './start.sh --lan') + '（同一个 Wi-Fi 下的手机也能打开）\n'
+    + (OS === 'win' ? '桌面图标：双击 make-shortcut.bat（在桌面放一个 Sherlot，带图标，双击就开）\n' : '')
     + '停止：' + (OS === 'win' ? '在应用窗口里 设置 → 退出程序；或关掉 start.bat 的窗口' : '在终端里按 Ctrl+C') + '\n\n'
     + '一开始没有地址栏、没有标签页，那是对了：它用的是 Edge / Chrome 的应用模式。\n'
     + '这个包里不含任何档案（data/ 没有打进来）。第一次运行会在本目录新建 data/。\n'

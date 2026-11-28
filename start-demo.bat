@@ -1,9 +1,11 @@
 @echo off
-chcp 65001 >nul
-title Sherlot 演示
+title Sherlot - demo
 cd /d "%~dp0"
 
-rem 优先用随包的运行时，其次是系统里装过的 Node
+rem ASCII only: see the note in start.bat (cmd splits UTF-8 batch lines).
+rem The Chinese details (fictional profile, offline engine) are printed by
+rem scripts/demo.js and server.js.
+
 set "NODE="
 if exist "%~dp0runtime\node.exe" set "NODE=%~dp0runtime\node.exe"
 if not defined NODE (
@@ -13,22 +15,22 @@ if not defined NODE (
 
 if not defined NODE (
   echo.
-  echo   [!] 没找到 Node.js，也没有随包的 runtime。
-  echo       办法一：装一个 Node 18 或以上版本  https://nodejs.org/
-  echo       办法二：把 node.exe 放进本目录的 runtime\ 文件夹，就是免安装版。
+  echo   [!] No Node.js found, and there is no bundled runtime\node.exe.
+  echo       Option 1: install Node 18 or newer   https://nodejs.org/
+  echo       Option 2: drop node.exe into the runtime\ folder next to this file.
   echo.
   pause
   exit /b 1
 )
 
 echo.
-echo   Sherlot 演示模式
-echo     档案  data-demo（虚构人物「林沐」，与你的真实档案完全隔离）
-echo     引擎  本地推理（强制离线：不联网、不用 Key）
-echo     地址  http://localhost:7790
-echo     重来  加 --reset 参数会清空演示档案再铺一遍
-echo   关闭这个窗口就停止服务。
+echo   Sherlot - demo mode
+echo     data    data-demo (fictional profile, kept apart from your real data)
+echo     engine  local, offline (no network, no API key)
+echo     again   add --reset to wipe the demo data and re-seed it
 echo.
+
+set "SHERLOT_FROM_BAT=1"
 
 "%NODE%" scripts\demo.js %*
 pause

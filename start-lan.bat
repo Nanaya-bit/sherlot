@@ -1,19 +1,15 @@
 @echo off
-chcp 65001 >nul
-title Sherlot（局域网）
+title Sherlot - LAN
 cd /d "%~dp0"
 
-rem 同一个 Wi-Fi 下的手机 / 别的电脑，用浏览器打开本机地址就能用。
-rem 别人第一次打开要输一句口令——口令就打在下面这个窗口里，重启不变。
-rem   这台机器自己打开不用输
-rem   想连本机也输一遍：        start.bat --lan --key-all
-rem   演示时想固定一个口令：    start.bat --lan --key ABCD-2345
-rem   完全不要口令（谁都能看）：start.bat --lan --no-key
-rem
-rem 口令只挡得住"随手点开看看"的人，挡不住真动手的。
-rem 所以别在公共 Wi-Fi 上一直开着；用完把这个窗口关掉。
-echo.
-echo   [!] 局域网模式：同一网络下的人都能打开这个地址。
-echo       已经加了口令（下面会打印一行「口令」），但别在公共 Wi-Fi 上久开。
-echo.
+rem ASCII only: see the note in start.bat (cmd splits UTF-8 batch lines).
+rem Phones / other machines on the same Wi-Fi can open this machine's address.
+rem The passphrase is printed by server.js (Chinese), and it stays the same
+rem across restarts. Variants:
+rem   start.bat --lan --key-all      also ask on this machine
+rem   start.bat --lan --key ABCD-2345  pin a passphrase for the demo
+rem   start.bat --lan --no-key       no passphrase at all (demo only)
+rem The passphrase only stops people who poke at it; do not leave this open
+rem on public Wi-Fi, and close the window when you are done.
+
 call "%~dp0start.bat" --lan

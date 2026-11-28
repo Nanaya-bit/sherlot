@@ -2770,6 +2770,19 @@ function onListening() {
   console.log('   Office ' + (caps.officeAuto ? '本机 Word / Excel / PowerPoint' : '系统默认程序（文件照常生成）')
     + (caps.pdf ? '，可导 PDF' : ''));
   console.log('   档案   ' + path.resolve(process.env.SHERLOT_DATA || path.join(__dirname, 'data')));
+  /*
+   * 这些字本该由 start.bat 打印，但 cmd 读 .bat 用的是控制台码页：
+   * 文件里的 UTF-8 中文会在字符中间被截断，剩下的半个字当成命令执行，
+   * 于是每开一次就冒出几行 "不是内部或外部命令"。.bat 里现在全是 ASCII，
+   * 中文从这儿出——Node 往控制台写字是 UTF-16，换哪种语言的 Windows 都对。
+   */
+  if (process.env.SHERLOT_FROM_BAT) {
+    console.log('   窗口   关掉这个黑窗口就停止服务；也可以 设置 → 退出程序');
+    console.log('          平时双击 Sherlot.vbs 就行：没有黑窗口，只出应用窗口');
+  }
+  if (isLan) {
+    console.log('   提醒   口令只挡得住随手点开看看的人，挡不住真动手的；公共 Wi-Fi 上别久开。');
+  }
   console.log('');
 
   /*
