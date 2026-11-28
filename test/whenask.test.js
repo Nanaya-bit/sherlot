@@ -360,6 +360,38 @@ console.log('\n── 13. 回复：大跨度也只问一句，不落库 ──')
   eq('第三天补齐', rt3.reminder && ymd(D(rt3.reminder.dueAt)), '2026-12-02');
 }
 
+console.log('\n── 14. 「下周」是他给的窗口，不是这件事的长度 ──');
+{
+  /*
+   * 现场：「唉，下周还有一项pre」→ 问"哪天、几点"→ 他答"周四晚上七点"。
+   * 日历上却铺了 12/3–12/9 整整七天，回复还说"到9号一共七天"。
+   * 根因：wholeSpanSaid 把"非具名段"一律当成整段，而"下周"只是落点窗口。
+   */
+  const p = offline.clockAsk('下周还有一项pre', NOW);
+  const r = offline.resolvePending(p, '周四晚上七点', NOW);
+  ok('答了哪天几点就落库', !!r && !!r.reminder, r && r.line);
+  eq('落在下周四 19:00', r.reminder && ymd(D(r.reminder.dueAt)) + ' ' + hm(D(r.reminder.dueAt)), '2026-12-03 19:00');
+  eq('就这一晚，不铺七天', r.reminder && r.reminder.untilAt, undefined);
+  eq('天数是一天', r.reminder && offline.spanDaysOf(r.reminder), 1);
+  ok('话里不出现"共 7 天"', r && !/共 7 天|到 12\/9/.test(r.line), r && r.line);
+
+  // 明说"整周都在"：只铺到这一周的周日，不跟着起点漂到窗口之外
+  const w = offline.resolveDay(p, '周四早上九点，整周都在外面', NOW);
+  eq('「整周都在」→ 铺到 12/06', w && ymd(D(w.reminder.untilAt)), '2026-12-06');
+
+  // 月窗口同理
+  const p2 = offline.clockAsk('下个月交房租', NOW);
+  const r2 = offline.resolvePending(p2, '12月10号下午三点', NOW);
+  eq('月窗口里给日子 → 也是一天', r2.reminder && r2.reminder.untilAt, undefined);
+
+  // 明确的区间（"12/2–12/4"）还是一整段，别被这次改动带走
+  const rg = offline.clockAsk('12月2号到4号去杭州出差', NOW);
+  if (rg && rg.span && rg.span.kind === 'range') {
+    const r3 = offline.resolvePending(rg, '2号早上九点出发', NOW);
+    eq('明确的区间仍然整段', r3.reminder && ymd(D(r3.reminder.untilAt)), '2026-12-04');
+  }
+}
+
 try { store.flush(); } catch (_) { }
 try { store.dispose(); } catch (_) { }
 try { fs.rmSync(TMP, { recursive: true, force: true }); } catch (_) { }
