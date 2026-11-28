@@ -108,6 +108,18 @@ function main() {
   ok('Sherlot.vbs 是 CRLF', vbs.includes('\r\n') && !/[^\r]\n/.test(vbs.toString('latin1')));
   ok('vbs 按自己所在目录找 server.js（快捷方式换了工作目录也不影响）',
     /GetParentFolderName\(WScript\.ScriptFullName\)/.test(vbs.toString('latin1')));
+  // 有人会把 .vbs 单独拷到桌面当"快捷方式"。那份拷贝旁边没有 server.js，
+  // 以前会以隐藏窗口跑一条注定失败的命令——看着就是"点了没反应"。
+  const v = vbs.toString('latin1');
+  ok('.vbs 先确认旁边有 server.js 才往下走', /FileExists\(here & "\\server\.js"\)/.test(v));
+  ok('缺了就写一份 Sherlot-error.txt（不靠脚本宿主的弹框，策略会把它吞掉）',
+    v.includes('Sherlot-error.txt') && /f\.Write msg/.test(v));
+  ok('用记事本把这份说明打开给人看', v.includes('notepad.exe'));
+  ok('说明里点名 make-shortcut.bat（告诉人正确的做法）', v.includes('make-shortcut.bat'));
+  ok('写完就 WScript.Quit 1，不会带着错误路径继续跑 node',
+    /WScript\.Quit 1/.test(v) && v.indexOf('WScript.Quit 1') < v.indexOf('cmd = node'));
+  ok('写不进文件夹就退到 %TEMP%，记事本也起不来就打开文件夹（两级兜底）',
+    v.includes('%TEMP%') && v.includes('explorer.exe /select'));
 
   const src = fs.readFileSync(path.join(ROOT, 'scripts', 'shortcut.js'), 'utf8');
   ok('脚本里没写死盘符（换机器、换盘符都能用）', !/[A-Za-z]:\\\\?(Competition|Users|Sherlot)/.test(src) && !/F:\\\\Competition/.test(src));
