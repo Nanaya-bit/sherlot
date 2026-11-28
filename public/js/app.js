@@ -3318,6 +3318,12 @@ function openSettings() {
     + '打开时：Windows 交给 Word / Excel / PowerPoint，macOS 与 Linux 交给系统默认程序。'
     + '文件都落在 <code>data/docs</code>，可以随时删。</div></div>'
     + '<div class="field"><label>做过的东西</label><div class="doclist" id="cfgDocs">还没有。</div></div>'
+    + '<div class="field"><label>档案备份</label>'
+    + '<div class="bkrow"><button class="btn ghost" id="cfgBackup">导出 data/ 备份</button>'
+    + '<label class="bkchk"><input type="checkbox" id="cfgBackupAll">连附件一起</label></div>'
+    + '<div class="tip" id="cfgBackupNote">正在数…</div>'
+    + '<div class="tip">打包成一个 zip 存到你手里：线索、消息、日程、各助手档案、按天留底。'
+    + 'Key 会被抹成空串，所以这个包能直接发给评委；解压覆盖回 <code>data/</code> 就是恢复（之后重填一次 Key）。</div></div>'
     + '<div class="field"><label>它能动手做的事</label><div class="toolchips" id="cfgTools">正在读…</div></div>'
     + '<div class="m-acts"><button class="btn solid" id="cfgSave">保存</button>'
     + '<button class="btn ghost" id="cfgTest">测试连接</button>'
@@ -3362,6 +3368,52 @@ function openSettings() {
     const box = $('#cfgTools');
     if (box) box.textContent = '读不到工具清单';
   });
+
+  /*
+   * 一键导出：先问一下服务端"这次要装几个文件、多少 KB"，
+   * 让人在按下去之前就知道会得到什么；真按下去了再整包取回来。
+   * 不用 window.location 直接跳：那样错了也看不见，只会静悄悄停在原地。
+   */
+  const bkNote = $('#cfgBackupNote');
+  const bkAll = $('#cfgBackupAll');
+  const bkBtn = $('#cfgBackup');
+  const bkInfo = () => {
+    if (!bkNote) return;
+    const q = (bkAll && bkAll.checked) ? '?files=1' : '';
+    api('/api/backup/info' + q).then(r => {
+      const kb = Math.max(1, Math.round(r.bytes / 1024));
+      bkNote.textContent = r.files + ' 个文件 · 打包前 ' + kb + ' KB · '
+        + r.counts.clues + ' 条线索 / ' + r.counts.messages + ' 条消息 / ' + r.counts.reminders + ' 条日程'
+        + ((r.skipped || []).length ? '（另有 ' + r.skipped.length + ' 项没带）' : '');
+    }).catch(e => { bkNote.textContent = '数不出来：' + e.message; });
+  };
+  bkInfo();
+  if (bkAll) bkAll.onchange = bkInfo;
+  if (bkBtn) bkBtn.onclick = async () => {
+    const was = bkBtn.textContent;
+    bkBtn.disabled = true;
+    bkBtn.textContent = '正在打包…';
+    try {
+      const r = await fetch('/api/backup' + ((bkAll && bkAll.checked) ? '?files=1' : ''), { credentials: 'same-origin' });
+      if (!r.ok) throw new Error(r.status === 401 ? '要先过口令' : 'HTTP ' + r.status);
+      const blob = await r.blob();
+      const m = /filename="([^"]+)"/.exec(r.headers.get('content-disposition') || '');
+      const name = (m && m[1]) || 'sherlot-data.zip';
+      const href = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = href;
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(href), 5000);
+      toast('已导出 ' + name + '（' + Math.max(1, Math.round(blob.size / 1024)) + ' KB）');
+    } catch (e) {
+      toast('导不出来：' + e.message, 'bad');
+    }
+    bkBtn.disabled = false;
+    bkBtn.textContent = was;
+  };
 
   $$('[data-preset]', layer).forEach(b => {
     b.onclick = () => {

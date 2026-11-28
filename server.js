@@ -49,6 +49,8 @@ const payload = require('./lib/payload');
 const wording = require('./lib/wording');
 // 局域网口令：只有别人也能连进来的时候才要（见 lib/lan.js）
 const lan = require('./lib/lan');
+// 一键导出 data/：赛前按一下，手里有份能带走的档案（见 lib/backup.js）
+const backup = require('./lib/backup');
 
 /* ---- 启动参数：三个系统同一套 ----
  *   node server.js                本机可访问（默认）
@@ -2043,6 +2045,33 @@ async function handle(req, res, u) {
     }
 
     if (p === '/api/chat' && req.method === 'POST') return handleChat(req, res);
+
+    /*
+     * 一键导出档案：赛前按一下，得到一个能带走的 zip。
+     *
+     * 只读磁盘上已经落好的那份，所以先 flush——不然刚说的那句话可能还只在内存里，
+     * 导出来正好缺掉最新的一句，那这份包就没意义了。
+     * 包里不带 Key（lib/backup.js 里抹掉），所以可以直接发给评委。
+     * ?files=1 才把 docs/、files/、wallpaper.jpg 一起带上。
+     */
+    if (p === '/api/backup/info' && req.method === 'GET') {
+      store.flush();
+      const want = u.searchParams.get('files') === '1';
+      return json(res, 200, backup.info({ dir: store.DATA_DIR, includeFiles: want }));
+    }
+
+    if (p === '/api/backup' && req.method === 'GET') {
+      store.flush();
+      const want = u.searchParams.get('files') === '1';
+      const pack = backup.make({ dir: store.DATA_DIR, includeFiles: want });
+      res.writeHead(200, {
+        'Content-Type': 'application/zip',
+        'Content-Disposition': 'attachment; filename="' + pack.name + '"',
+        'Content-Length': pack.buffer.length,
+        'Cache-Control': 'no-store'
+      });
+      return res.end(pack.buffer);
+    }
 
     /* ---- 局内旁路：开了就只聊天、只动手，不拆词不画像不落库 ---- */
     if (p === '/api/ephemeral') {
