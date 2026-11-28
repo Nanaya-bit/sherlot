@@ -4,6 +4,7 @@
 # Windows 脚本必须 CRLF，否则 cmd 解析会出问题；Unix 脚本必须 LF
 *.bat  text eol=crlf
 *.cmd  text eol=crlf
+*.vbs  text eol=crlf
 *.sh   text eol=lf
 *.command text eol=lf
 

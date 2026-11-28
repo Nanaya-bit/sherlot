@@ -51,6 +51,8 @@ const wording = require('./lib/wording');
 const lan = require('./lib/lan');
 // 一键导出 data/：赛前按一下，手里有份能带走的档案（见 lib/backup.js）
 const backup = require('./lib/backup');
+// 应用窗口：用浏览器的 --app 模式开，没有地址栏（见 lib/shell.js）
+const shell = require('./lib/shell');
 
 /* ---- 启动参数：三个系统同一套 ----
  *   node server.js                本机可访问（默认）
@@ -113,7 +115,9 @@ const MIME = {
   '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon',
   '.woff2': 'font/woff2',
-  '.mp3': 'audio/mpeg'
+  '.mp3': 'audio/mpeg',
+  // 应用清单：写错类型，浏览器会当附件下载，装不到桌面
+  '.webmanifest': 'application/manifest+json; charset=utf-8'
 };
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -2030,9 +2034,14 @@ async function handle(req, res, u) {
     if (p === '/api/health') {
       return json(res, 200, {
         ok: true,
+        // 认人用的：启动时靠它判断"这个端口上是不是已经有一份 Sherlot"
+        app: 'sherlot',
         engine: llm.available() ? 'llm' : 'local',
         at: store.nowISO(),
-        platform: platform.caps()
+        platform: platform.caps(),
+        // 是不是坐在这台机器前：局域网进来的人不该看到"退出程序"这种按钮
+        local: lan.isLocal(req),
+        port: PORT
       });
     }
 
@@ -2583,6 +2592,24 @@ async function handle(req, res, u) {
       }
     }
 
+    /*
+     * 退出程序。
+     *
+     * 做成应用之后没有黑窗口可以按 Ctrl+C，用户关掉那个窗口，后台还留着 70MB 的进程，
+     * 下次双击又起一份、去抢同一份档案。所以给自己留一个体面的出口。
+     *
+     * 只认本机：局域网里别人也能连进来，不能让他按一下就把这台机器上的服务关了。
+     * 先 flush 再退：不等那 150ms 的自动保存，刚说的话立刻落盘。
+     */
+    if (p === '/api/quit' && req.method === 'POST') {
+      if (!lan.isLocal(req)) return json(res, 403, { error: '只能在这台机器上关掉它' });
+      store.flush();
+      json(res, 200, { ok: true, bye: true });
+      // 给这次响应留出写出去的时间，再退；慌着 exit 会让前端看到一个断掉的请求
+      setTimeout(() => process.exit(0), 150);
+      return;
+    }
+
     if (p === '/api/reset' && req.method === 'POST') {
       const body = await readBody(req);
       // 这里指的永远是主对话；工坊那一格有自己的清空（/api/workshop 的 clear）
@@ -2754,22 +2781,30 @@ function onListening() {
   const sweepTimer = setInterval(() => { payload.sweep().catch(() => { }); }, 10 * 60 * 1000);
   if (sweepTimer.unref) sweepTimer.unref();
 
-  // 启动后自动开浏览器（本地小工具，省得手动敲地址）
+  // 启动后自动开窗口（本地小工具，省得手动敲地址）
   if (!process.env.SHERLOT_NO_OPEN && !ARGV.includes('--no-open')) {
     /*
      * 地址写 127.0.0.1，不写 localhost：有的 Windows 上 localhost 先解析到 ::1，
      * 而服务只听着 IPv4，浏览器会打开一个"打不开"的页面——看着就像没打开。
+     *
+     * 用 --app 开：没有地址栏、没有标签页，任务栏里是独立的一项。
+     * 找不到 Chromium 系浏览器就退回默认浏览器——宁可像网页，不可打不开。
      */
     const url = 'http://127.0.0.1:' + PORT;
     let r = null;
     try {
-      r = platform.openExternal(url);
+      r = shell.openWindow(url);
     } catch (e) {
       // 开不了不至于让服务起不来，但得说清楚，别让人以为程序坏了
-      console.log('   浏览器 没能自动打开：' + (e.message || '未知原因'));
+      console.log('   窗口   没能自动打开：' + (e.message || '未知原因'));
+    }
+    if (r && r.ok) {
+      console.log('   窗口   ' + (r.app
+        ? '应用窗口已打开（' + r.via + '，没有地址栏）'
+        : '已用默认浏览器打开（这台机器上没有 Edge / Chrome，装一个会更像应用）'));
+    } else {
       console.log('           手动访问 ' + url + ' 就行，服务已经在跑。');
     }
-    if (r && r.ok) console.log('   浏览器 已打开（' + (r.via || '默认方式') + '）');
     console.log('');
   }
 }
@@ -2823,4 +2858,33 @@ function startServer(port, left) {
   });
 }
 
-startServer(PORT, PORT_TRIES);
+/**
+ * 启动前先问一句：这个端口上是不是已经有一份 Sherlot 在跑？
+ *
+ * 以前的处理是"端口被占就往后换一个"。一个人用没问题，但双击两次就会变成
+ * 两个进程同时读写同一个 data/state.json——没有文件锁，后写的会把先写的盖掉。
+ * 做成应用之后这件事更容易发生（图标双击两下、或者关窗口时忘了它在后台）。
+ *
+ * 所以先认人：/api/health 里带着 app:"sherlot"，是自家人就只把窗口叫出来，
+ * 这一份立刻退掉，一个字节都不写。
+ */
+async function boot() {
+  const url = 'http://127.0.0.1:' + PORT;
+  const hit = await shell.probe(PORT);
+  if (hit) {
+    console.log('');
+    console.log('  Sherlot 已经在跑了：' + url);
+    console.log('  再起一份只会去抢同一份档案，所以这一次只帮你把窗口叫出来。');
+    if (!process.env.SHERLOT_NO_OPEN && !ARGV.includes('--no-open')) {
+      let r = null;
+      try { r = shell.openWindow(url); } catch (_) { }
+      console.log('  窗口   ' + (r && r.ok ? '已打开（' + r.via + '）' : '没能打开，手动访问 ' + url));
+    }
+    // 这一份没读过档案；把内存里的引用放掉，退出钩子就不会写回一个空档案
+    store.dispose();
+    process.exit(0);
+  }
+  startServer(PORT, PORT_TRIES);
+}
+
+boot();

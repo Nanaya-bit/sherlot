@@ -3328,6 +3328,7 @@ function openSettings() {
     + '<div class="m-acts"><button class="btn solid" id="cfgSave">保存</button>'
     + '<button class="btn ghost" id="cfgTest">测试连接</button>'
     + '<button class="btn ghost" id="cfgClose">关闭</button>'
+    + '<button class="btn danger" id="cfgQuit" hidden>退出程序</button>'
     + '<span class="result" id="cfgResult"></span></div>'
     + '</div>';
   layer.hidden = false;
@@ -3425,6 +3426,25 @@ function openSettings() {
   });
   $('#cfgClose').onclick = () => { layer.hidden = true; };
   layer.onclick = e => { if (e.target === layer) layer.hidden = true; };
+
+  /*
+   * 退出程序：做成应用之后没有黑窗口可按 Ctrl+C，得有一个体面的出口。
+   * 只在这台机器上显示——局域网里别人也能连进来，不能让他一按就把服务关了。
+   */
+  const quitBtn = $('#cfgQuit');
+  if (quitBtn) {
+    api('/api/health').then(h => { if (h && h.local) quitBtn.hidden = false; }).catch(() => { });
+    quitBtn.onclick = async () => {
+      if (!window.confirm('关掉 Sherlot？档案已经存好了，下次双击图标再打开。')) return;
+      quitBtn.disabled = true;
+      quitBtn.textContent = '正在关闭…';
+      // 服务会先回一句再退，所以这个请求本身可能是"断在半路"的，不当失败处理
+      await api('/api/quit', { method: 'POST', body: {} }).catch(() => { });
+      layer.hidden = true;
+      document.body.innerHTML = '<div class="bye"><b>Sherlot 已经关掉了</b>'
+        + '<span>这个窗口可以关掉；下次双击图标再打开，档案都还在。</span></div>';
+    };
+  }
   $('#cfgSave').onclick = async () => {
     const body = {
       baseUrl: $('#cfgBase').value.trim(),

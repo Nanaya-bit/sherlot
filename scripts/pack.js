@@ -22,7 +22,7 @@ const NAME = `sherlot-${OS}-${ARCH}`;
 const DIST = path.join(ROOT, 'dist');
 const OUT = path.join(DIST, NAME);
 
-const COPY = ['server.js', 'package.json', 'README.md', 'start.bat', 'start.sh', 'start.command', 'start-lan.bat', 'start-demo.bat', 'start-demo.sh'];
+const COPY = ['server.js', 'package.json', 'README.md', 'Sherlot.vbs', 'start.bat', 'start.sh', 'start.command', 'start-lan.bat', 'start-demo.bat', 'start-demo.sh'];
 const COPY_DIRS = ['lib', 'public', 'docs'];
 // 演示模式的两个脚本要跟着包走：路演用的就是它
 const COPY_FILES = ['scripts/demo.js', 'scripts/demo-seed.js'];
@@ -89,7 +89,7 @@ function main() {
   }
 
   // 4. 一句话说明
-  const first = OS === 'win' ? '双击 start.bat'
+  const first = OS === 'win' ? '双击 Sherlot.vbs（没有黑窗口，直接出应用窗口；要看日志就用 start.bat）'
     : OS === 'mac' ? '双击 start.command（被系统拦下就右键 → 打开）'
       : '在终端里执行 ./start.sh';
   fs.writeFileSync(path.join(OUT, 'START-HERE.txt'),
@@ -97,7 +97,8 @@ function main() {
     + '启动：' + first + '\n'
     + '演示：' + (OS === 'win' ? '双击 start-demo.bat' : './start-demo.sh') + '（虚构档案，不碰真档案，强制离线）\n'
     + '局域网：' + (OS === 'win' ? '双击 start-lan.bat' : './start.sh --lan') + '（同一个 Wi-Fi 下的手机也能打开）\n'
-    + '停止：关掉那个窗口，或按 Ctrl+C\n\n'
+    + '停止：' + (OS === 'win' ? '在应用窗口里 设置 → 退出程序；或关掉 start.bat 的窗口' : '在终端里按 Ctrl+C') + '\n\n'
+    + '一开始没有地址栏、没有标签页，那是对了：它用的是 Edge / Chrome 的应用模式。\n'
     + '这个包里不含任何档案（data/ 没有打进来）。第一次运行会在本目录新建 data/。\n'
     + '没有配模型 Key 也能用：走本地推理，断网可演示。\n', 'utf8');
 
