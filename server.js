@@ -7,6 +7,7 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const zlib = require('zlib');
 
 const store = require('./lib/store');
 const llm = require('./lib/llm');
@@ -66,7 +67,8 @@ function argValue(name) {
 }
 const WANT_LAN = ARGV.includes('--lan');
 const HOST = argValue('--host') || process.env.SHERLOT_HOST || (WANT_LAN ? '0.0.0.0' : '127.0.0.1');
-const PORT = Number(argValue('--port') || process.env.PORT || 7788);
+// 端口会被 startServer 改（被占时换下一个），所以是 let
+let PORT = Number(argValue('--port') || process.env.PORT || 7788);
 const PUBLIC_DIR = path.join(__dirname, 'public');
 // 上传的文件也按助手分目录
 function filesDir() { return path.join(store.dirOf(store.curId()), 'files'); }
@@ -89,14 +91,28 @@ const MIME = {
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
+/*
+ * 所有 JSON 都走这里。
+ *
+ * 档案会越攒越大（真档案 513 条线索、200 条消息，一份 /api/state 就 470KB），
+ * 前端每半分钟还要拉一次。JSON 是压缩率最高的一类内容——同一个包 gzip 之后
+ * 二十几 KB，省的是本机的网络栈和浏览器解析，不改变任何字段。
+ * 小的响应不压：几十字节的包压完反而更大，还多一次 CPU。
+ */
 function json(res, code, obj) {
-  const body = JSON.stringify(obj);
-  res.writeHead(code, {
+  const body = Buffer.from(JSON.stringify(obj), 'utf8');
+  const ae = String((res.req && res.req.headers && res.req.headers['accept-encoding']) || '');
+  const canGzip = body.length > 1024 && /\bgzip\b/.test(ae);
+  const payload = canGzip ? zlib.gzipSync(body, { level: 6 }) : body;
+  const head = {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
-    'Content-Length': Buffer.byteLength(body)
-  });
-  res.end(body);
+    'Content-Length': payload.length,
+    Vary: 'Accept-Encoding'
+  };
+  if (canGzip) head['Content-Encoding'] = 'gzip';
+  res.writeHead(code, head);
+  res.end(payload);
 }
 
 function readBody(req, limit = 2 * 1024 * 1024) {
@@ -2615,7 +2631,7 @@ const server = http.createServer((req, res) => {
   }));
 });
 
-server.listen(PORT, HOST, () => {
+function onListening() {
   const cfg = store.publicState().config;
   const caps = platform.caps();
   const lan = HOST === '0.0.0.0' || HOST === '::';
@@ -2671,4 +2687,55 @@ server.listen(PORT, HOST, () => {
     if (r && r.ok) console.log('   浏览器 已打开（' + (r.via || '默认方式') + '）');
     console.log('');
   }
-});
+}
+
+/*
+ * 起服务：端口被占就换下一个再试。
+ *
+ * 以前 server.listen 没有 error 处理，7788 被占（最常见的原因：上一次的窗口还开着，
+ * 或者另一个终端里也跑着一份）是一屏红色堆栈，看着像程序坏了。其实换一个端口就能用。
+ * 所以：占着就往后找，最多试十个；实在都被占，才把话说清楚——关掉那个窗口，
+ * 或者自己指定一个端口。注意浏览器只在真起来了之后才打开，地址永远是真的那一个。
+ */
+const PORT_TRIES = 10;
+
+function startServer(port, left) {
+  PORT = port;
+  const onError = err => {
+    server.removeListener('error', onError);
+    const busy = err && err.code === 'EADDRINUSE';
+    if (busy && left > 1) {
+      console.log('   端口 ' + port + ' 被占用了（多半是上一次的窗口还没关），换成 ' + (port + 1) + ' 再试。');
+      startServer(port + 1, left - 1);
+      return;
+    }
+    if (busy) {
+      console.log('');
+      console.log('  ' + port + ' 附近连着 ' + PORT_TRIES + ' 个端口都占着，起不来了。');
+      console.log('  两个办法：');
+      console.log('    1) 把多余的那个 Sherlot 窗口关掉，再双击 start.bat；');
+      console.log('    2) 自己指定一个空闲端口：');
+      console.log('       start.bat --port 7800          （Windows）');
+      console.log('       PORT=7800 npm start            （macOS / Linux）');
+      console.log('');
+      process.exit(1);
+    }
+    // 端口被占之外的事（没权限、地址不合法）：原样说出来，别吞
+    console.log('');
+    console.log('  服务起不来：' + ((err && err.message) || err));
+    if (err && err.code === 'EACCES') {
+      console.log('  这个端口要用管理员权限才能开，换一个 1024 以上的：start.bat --port 7800');
+    }
+    console.log('');
+    process.exit(1);
+  };
+  server.once('error', onError);
+  server.listen(port, HOST, () => {
+    server.removeListener('error', onError);
+    // 起来之后还得有个兜底：运行中再出错，不该是一屏没人管的红字
+    server.on('error', e => console.error('[server] ' + ((e && e.message) || e)));
+    onListening();
+  });
+}
+
+startServer(PORT, PORT_TRIES);
