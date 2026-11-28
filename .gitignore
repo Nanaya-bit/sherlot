@@ -1,0 +1,8 @@
+# 整个 data/ 都不进版本库：
+#   state.json 是真档案，config.json 里还有 API Key，files/ docs/ 是他传过的原件。
+# 以前只忽略 state.json，一旦 git init，Key 和附件会跟着第一次 commit 走。
+data/
+data-demo/
+node_modules/
+dist/
+runtime/

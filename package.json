@@ -1,0 +1,18 @@
+{
+  "name": "sherlot",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Sherlot — 一个会记事的侦探小盒：记事 + 到点提醒 + 对你做深度学习式画像",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "demo": "node scripts/demo.js",
+    "demo:reset": "node scripts/demo.js --reset",
+    "pack": "node scripts/pack.js",
+    "test": "node test/math.test.js && node test/reason.test.js && node test/chain.test.js && node test/batch.test.js && node test/capabilities.test.js && node test/need.test.js && node test/assistants.test.js && node test/agenda.test.js && node test/multitask.test.js && node test/whenask.test.js && node test/audit.test.js && node test/period.test.js && node test/events.test.js && node test/stuck.test.js && node test/deepen.test.js && node test/conflict.test.js && node test/payload.test.js && node test/plan.test.js && node test/vague.test.js && node test/span.test.js && node test/everyday.test.js && node test/calendar.test.js && node test/correct.test.js && node test/negask.test.js && node test/denial.test.js && node test/vent.test.js && node test/fact.test.js && node test/site.test.js && node test/life.test.js && node test/doubt.test.js && node test/sweep.test.js && node test/ask.test.js && node test/wording.test.js && node test/kind.test.js && node test/theme.test.js && node test/contrast.test.js && node test/wallpaper.test.js && node test/lead.test.js && node test/persona.test.js && node test/ephemeral.test.js && node test/workshop.test.js && node test/attach.test.js && node test/mathkit.test.js && node test/verify.test.js && node test/asr.test.js && node test/voice.test.js && node test/mood.test.js && node test/platform.test.js && node test/demo.test.js && node test/composer.test.js && node test/keep.test.js && node test/ddl.test.js && node test/care.test.js && node test/attribute.test.js && node test/proactive.test.js && node test/topic.test.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

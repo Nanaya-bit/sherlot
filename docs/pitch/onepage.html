@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Sherlot · 一页纸（主动推理）</title>
+<style>
+  :root{
+    --bg:#0b1020; --ink:#eef2ff; --dim:#9aa7c7; --line:rgba(150,170,220,.22);
+    --cyan:#4fd1c5; --gold:#f6c76b; --rose:#f08a9b;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{height:100%}
+  body{
+    background:#05070f; color:var(--ink);
+    font-family:"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",system-ui,sans-serif;
+    display:flex; align-items:center; justify-content:center; padding:0;
+  }
+  .slide{
+    width:1280px; height:720px; flex:none;
+    background:
+      radial-gradient(900px 480px at 78% -10%, rgba(79,209,197,.16), transparent 60%),
+      radial-gradient(700px 420px at 6% 110%, rgba(246,199,107,.10), transparent 60%),
+      var(--bg);
+    border:1px solid var(--line); border-radius:18px;
+    padding:44px 52px 34px; position:relative; overflow:hidden;
+    display:flex; flex-direction:column;
+  }
+  .kicker{display:flex; justify-content:space-between; align-items:center; color:var(--dim); font-size:13px; letter-spacing:.14em}
+  .kicker b{color:var(--cyan); font-weight:600; letter-spacing:.18em}
+  h1{font-size:44px; line-height:1.18; margin-top:14px; letter-spacing:.01em; font-weight:700}
+  h1 em{font-style:normal; color:var(--gold)}
+  .sub{margin-top:12px; color:var(--dim); font-size:16px; line-height:1.6}
+  .grid{display:grid; grid-template-columns:300px 1fr 300px; gap:28px; margin-top:30px; flex:1; min-height:0}
+
+  .col h2{font-size:12px; color:var(--dim); letter-spacing:.16em; font-weight:600; margin-bottom:9px}
+  .who{font-size:17px; line-height:1.62}
+  .who b{color:var(--gold); font-weight:600}
+  .now{margin-top:18px; font-size:14px; color:var(--dim); line-height:1.7}
+  .now span{color:var(--ink)}
+
+  .chain{display:flex; align-items:stretch; gap:8px; margin-top:2px}
+  .step{flex:1; border:1px solid var(--line); border-radius:12px; padding:16px 12px; background:rgba(255,255,255,.025)}
+  .step .n{font-size:11px; color:var(--dim); letter-spacing:.1em}
+  .step .t{font-size:16px; margin-top:6px; font-weight:600}
+  .step .d{font-size:12px; color:var(--dim); margin-top:6px; line-height:1.55}
+  .arrow{align-self:center; color:var(--cyan); font-size:16px; padding:0 1px}
+  .shots{display:grid; grid-template-columns:repeat(3,1fr); gap:10px; margin-top:18px}
+  .shot{border:1px solid var(--line); border-radius:10px; overflow:hidden; background:#0e1428}
+  .shot img{display:block; width:100%; height:168px; object-fit:cover; object-position:top center}
+  .shot p{font-size:12.5px; color:var(--dim); padding:7px 9px; border-top:1px solid var(--line)}
+  .demo{margin-top:10px; font-size:13px; color:var(--dim)}
+  .demo b{color:var(--cyan); font-weight:600}
+
+  .right .box{border:1px solid var(--line); border-radius:12px; padding:13px 14px; background:rgba(255,255,255,.025); margin-bottom:10px}
+  .right .box h3{font-size:12px; color:var(--dim); letter-spacing:.14em; margin-bottom:7px; font-weight:600}
+  .right ul{list-style:none; font-size:12.5px; line-height:1.75; color:var(--ink)}
+  .right li:before{content:"·"; color:var(--cyan); margin-right:7px}
+  .right .next{font-size:13px; line-height:1.85; color:var(--dim); text-align:left}
+  .right .next b{color:var(--ink); font-weight:600}
+
+  footer{display:flex; justify-content:space-between; align-items:center; margin-top:20px; padding-top:14px; border-top:1px solid var(--line); font-size:12px; color:var(--dim)}
+  footer .tags{display:flex; gap:16px}
+  footer .tags span:before{content:"◇"; color:var(--cyan); margin-right:5px; font-size:10px}
+  footer .who-said{color:var(--dim); font-style:italic}
+
+  @media print{
+    @page{size:1280px 720px; margin:0}
+    body{padding:0; background:#fff}
+    .slide{border:none; border-radius:0}
+  }
+</style>
+</head>
+<body>
+<div class="slide">
+  <div class="kicker"><b>JIKESONG S1 · 类脑智能</b><span>预测 · 误差 · 提问 · 更新 · 交付</span></div>
+
+  <h1>Sherlot：一个会<em>主动推理</em>的记事小盒</h1>
+  <p class="sub">先拿旧档案猜你是谁（生成模型），猜不对才开口——只问最空的那格（主动采样）；你答一句，它连置信度一起改（后验更新）。<br><b style="color:var(--gold);font-weight:600">猜得越准，问得越少；到点递过来的东西也越贴身。</b></p>
+
+  <div class="grid">
+    <div class="col">
+      <h2>给谁</h2>
+      <p class="who">每周都要交一份<b>有格式要求的长文档</b>、又被截止日追着跑的大学生与研究生。</p>
+      <p class="now">他们现在怎么凑合：<br><span>备忘录列三条 + 三个闹钟 + 在群里问师兄要模板。</span></p>
+      <p class="now">共享的不是"健忘"，是<span>启动成本</span>：知道要做，起不来；起来了，结构没定。</p>
+      <p class="now">而这几件事恰好<span>猜得出来</span>：交什么、卡在哪、今晚几点最清醒——不用他自己填表。</p>
+      <p class="now" style="margin-top:24px; padding-top:15px; border-top:1px solid var(--line)">这不是一份 PPT：本机正跑着一份真档案——<span>147 条线索、11 条日程、4397 项自动测试</span>。断网也是这个数。</p>
+    </div>
+
+    <div class="col">
+      <h2>它怎么想（不是关键词→标签，是先猜再问）</h2>
+      <div class="chain">
+        <div class="step"><div class="n">01</div><div class="t">先猜</div><div class="d">档案：写报告、拖到最后</div></div>
+        <div class="arrow">→</div>
+        <div class="step"><div class="n">02</div><div class="t">对不上</div><div class="d">这句没命中旧账</div></div>
+        <div class="arrow">→</div>
+        <div class="step"><div class="n">03</div><div class="t">问一句</div><div class="d">只问最空的那格</div></div>
+        <div class="arrow">→</div>
+        <div class="step"><div class="n">04</div><div class="t">改档案</div><div class="d">抬置信度；到点给骨架</div></div>
+      </div>
+
+      <div class="shots">
+        <div class="shot"><img src="../preview-chat.png" alt="对话与拆词"><p>一句话进来，当场拆词、当场猜</p></div>
+        <div class="shot"><img src="../preview-delivery.png" alt="到点交付"><p>猜准了，到点递的是一张能动手的卡</p></div>
+        <div class="shot"><img src="../ephemeral-on.png" alt="旁路模式"><p>不想被猜：这段只聊不记，线索数不变</p></div>
+      </div>
+      <p class="demo">现场演五帧：<b>先猜 → 对不上 → 问一句 → 改档案</b>，最后落到"到点交货"。</p>
+    </div>
+
+    <div class="col right">
+      <div class="box">
+        <h3>类脑在哪（五个概念，五个模块）</h3>
+        <ul>
+          <li>生成模型 → 档案 + 十六类词，各带置信度</li>
+          <li>预测 → 旧档 × 新话，两跳合流</li>
+          <li>预测误差 → 新词和旧账打架："这跟你之前不一样"</li>
+          <li>主动采样 → 只问最空的那三格</li>
+          <li>后验更新 → 答一句抬置信度，旧账按年龄打折</li>
+        </ul>
+      </div>
+      <div class="box">
+        <h3>和它们差在哪</h3>
+        <ul>
+          <li>手机提醒：只说几点，不说写什么</li>
+          <li>Notion：要你先建模板、先填表</li>
+          <li>ChatGPT：每次重讲背景，关掉就忘</li>
+        </ul>
+      </div>
+      <div class="box">
+        <h3>边界（也是信任）</h3>
+        <ul>
+          <li>本地优先，断网、没 Key 也能跑</li>
+          <li>每条线索带原话，可单条遗忘</li>
+          <li>旁路一整段不记，关掉即焚</li>
+          <li>不替写、不诊断、不猜收入</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+
+  <footer>
+    <div class="tags"><span>零依赖 Node</span><span>Windows / macOS / Linux</span><span>演示档案与真档案隔离</span></div>
+    <div class="who-said">"提醒工具告诉你该写了；它先猜你会卡在哪，猜错才问。"</div>
+  </footer>
+</div>
+</body>
+</html>
