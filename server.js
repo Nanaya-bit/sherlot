@@ -47,6 +47,8 @@ const theme = require('./lib/theme');
 const payload = require('./lib/payload');
 // 把本地定死的事实交给模型换个人话说（见 lib/wording.js）
 const wording = require('./lib/wording');
+// 局域网口令：只有别人也能连进来的时候才要（见 lib/lan.js）
+const lan = require('./lib/lan');
 
 /* ---- 启动参数：三个系统同一套 ----
  *   node server.js                本机可访问（默认）
@@ -54,6 +56,8 @@ const wording = require('./lib/wording');
  *   node server.js --port 8080    换端口
  *   node server.js --no-open      不自动开浏览器
  *   node server.js --offline      强制本地引擎（演示 / 断网演练，Key 不用删）
+ *   node server.js --key AB12-CD34  指定局域网口令（默认自动生成、存在 config.json）
+ *   node server.js --no-key       局域网模式也不要口令（谁都能看，不推荐）
  */
 const ARGV = process.argv.slice(2);
 if (ARGV.includes('--offline')) process.env.SHERLOT_OFFLINE = '1';
@@ -67,6 +71,27 @@ function argValue(name) {
 }
 const WANT_LAN = ARGV.includes('--lan');
 const HOST = argValue('--host') || process.env.SHERLOT_HOST || (WANT_LAN ? '0.0.0.0' : '127.0.0.1');
+/*
+ * 要不要口令：只看"别人连得进来吗"。
+ * 127.0.0.1 / ::1 是自己跟自己说话，不用输；一旦绑到 0.0.0.0 或某个网卡地址，
+ * 同网段的人打开就能读到全部档案、还能替你删日程——那就得对一句。
+ * --no-key 是留给"我就想在会场投影上让所有人点开看看"的，会大声提示风险。
+ */
+const LAN_OPEN = !!(argValue('--host') || process.env.SHERLOT_HOST) &&
+  !/^(127\.0\.0\.1|::1|localhost)$/i.test(argValue('--host') || process.env.SHERLOT_HOST || '');
+const NEED_KEY = (WANT_LAN || LAN_OPEN) && !ARGV.includes('--no-key');
+/*
+ * 本机要不要也输口令。默认不要——一个人用的盒子不该每次打开先输密码。
+ * 但有两种情况这个默认不合适：共用一台电脑，或者想照着"手机那套流程"走一遍（测试也靠它）。
+ */
+const KEY_ALL = ARGV.includes('--key-all') || process.env.SHERLOT_KEY_ALL === '1';
+// 口令在第一次真正用到时才去读/生（那时 store 已经起来了，不会在模块加载时碰磁盘）
+let KEY = null;
+function lanKey() {
+  if (!NEED_KEY) return null;
+  if (!KEY) KEY = lan.tokenOf(store, argValue('--key') || process.env.SHERLOT_KEY || '');
+  return KEY;
+}
 // 端口会被 startServer 改（被占时换下一个），所以是 let
 let PORT = Number(argValue('--port') || process.env.PORT || 7788);
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -2620,6 +2645,30 @@ const server = http.createServer((req, res) => {
   try { u = new URL(req.url, 'http://' + (req.headers.host || 'localhost')); }
   catch (_) { return json(res, 400, { error: '地址不对' }); }
 
+  /*
+   * 局域网口令闸门。单机模式（127.0.0.1）NEED_KEY 是 false，这里一行都不执行，
+   * 一个人用的时候不该多一步输密码。
+   *
+   * 放行的只有三样：
+   *   /api/health  连不连得上——手机第一次打不开时，得能先分清是网络问题还是口令问题
+   *   /__key       交口令（自己就是门）
+   *   带 ?k= 的链接 收下 cookie 之后立刻跳回干净地址，地址栏不留口令
+   */
+  if (NEED_KEY) {
+    const k = lanKey();
+    if (u.pathname === '/__key' && req.method === 'POST') return lan.submit(req, res, { token: k.token });
+    // 坐在这台机器前的人不用输：只认 TCP 那一头，伪造的 X-Forwarded-For 不算
+    if ((KEY_ALL || !lan.isLocal(req)) && u.pathname !== '/api/health') {
+      const hit = lan.from(req, u, k.token);
+      if (!hit.ok) {
+        // 接口给 JSON，页面给那张卡片：浏览器打开时看到的是能输入的东西，不是一段 {"error":...}
+        if (u.pathname.startsWith('/api/')) return lan.denyJson(res, 401);
+        return lan.deny(res, lan.page({ to: u.pathname + (u.search || '') }), 200);
+      }
+      if (hit.via === 'query') return lan.adopt(res, u, k.token);
+    }
+  }
+
   const asked = String(req.headers['x-assistant'] || u.searchParams.get('a') || '').slice(0, 40);
   const known = asked && store.listAssistants().some(a => a.id === asked);
   const id = known ? asked : store.activeId();
@@ -2634,7 +2683,7 @@ const server = http.createServer((req, res) => {
 function onListening() {
   const cfg = store.publicState().config;
   const caps = platform.caps();
-  const lan = HOST === '0.0.0.0' || HOST === '::';
+  const isLan = HOST === '0.0.0.0' || HOST === '::';
   console.log('');
   console.log('  ╭──────────────────────────────────────────╮');
   console.log('  │   Sherlot · 记事小盒 & 兼职侦探           │');
@@ -2642,7 +2691,7 @@ function onListening() {
   console.log('   系统   ' + platform.label());
   // 展示也写 127.0.0.1：跟自动打开的那个地址保持一致，免得"它开的能开、我粘的打不开"
   console.log('   地址   http://' + (HOST === '127.0.0.1' || HOST === '0.0.0.0' || HOST === '::' ? '127.0.0.1' : HOST) + ':' + PORT);
-  if (lan) {
+  if (isLan) {
     // 内网地址优先；VPN / 虚拟网卡在有真实网卡时不报
     const all = platform.netAddrs();
     const real = all.filter(a => !a.virtual);
@@ -2652,7 +2701,14 @@ function onListening() {
     } else {
       console.log('   同网段 （没读到可用地址，用 ipconfig / ifconfig 看一眼本机 IP）');
     }
-    console.log('          （局域网模式：同一网络下的人都能打开，能看到这台机器上的档案）');
+    console.log('          （局域网模式：同一网络下的人都能打开。除这台机器外，第一次要输下面的口令）');
+  }
+  if (NEED_KEY) {
+    const k = lanKey();
+    console.log('   口令   ' + k.token + (k.from === 'new' ? '（新生成，已记进 config.json，下次还是它）' : ''));
+    console.log('          这台机器自己打开不用输；手机 / 别的电脑第一次输一次，之后那台设备就记住了。');
+  } else if (WANT_LAN || LAN_OPEN) {
+    console.log('   口令   （没开：谁都能打开，也能替你删日程——只适合当场演示）');
   }
   console.log('   引擎   ' + (cfg.engine === 'llm' ? '大模型（' + cfg.model + '）' : '本地推理（未配置 Key，可在设置里接入）'));
   console.log('   Office ' + (caps.officeAuto ? '本机 Word / Excel / PowerPoint' : '系统默认程序（文件照常生成）')
