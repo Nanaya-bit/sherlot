@@ -104,6 +104,9 @@ function psSource(s) {
     '$lnk.Save()',
     // 回读一遍：Save 不报错不等于写对了
     '$back = $ws.CreateShortcut(' + q(s.link) + ')',
+    // 不指定的话 PowerShell 按系统代码页（简中是 936）输出，Node 按 UTF-8 读，
+    // 中文路径就变成 "SherlotӲ��"——校验等于没做，打印出来也是乱码。
+    '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
     '[Console]::Out.WriteLine($back.TargetPath + "|" + $back.Arguments + "|" + $back.IconLocation)'
   ].join('\r\n');
 }

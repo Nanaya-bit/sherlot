@@ -28,6 +28,9 @@ function ok(label, cond, extra) {
 /** 回读一个 .lnk（走一次 PowerShell，读的是文件本身，不是我们刚才写的变量） */
 function readBack(link) {
   const lines = [
+    // 系统代码页（936）输出的字节按 UTF-8 解码，中文路径会成了乱码字符串，
+    // 那样"回读一致"永远是假失败——这里先把输出钉成 UTF-8。
+    '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
     '$ws = New-Object -ComObject WScript.Shell',
     '$l = $ws.CreateShortcut(' + "'" + link.replace(/'/g, "''") + "'" + ')',
     '[Console]::Out.WriteLine("T|" + $l.TargetPath)',
