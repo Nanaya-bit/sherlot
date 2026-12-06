@@ -118,7 +118,8 @@ console.log('\n④ 本地引擎：说记上了，就真记上');
   eq('标题干净', a.reminders[0] && a.reminders[0].title, '给家里人打电话');
   eq('时间是今晚 20:00', a.reminders[0] && hm(a.reminders[0].dueAt), '20:00');
   eq('日子是今天', a.reminders[0] && ymd(a.reminders[0].dueAt), '2026-11-24');
-  ok('回复说记下了', /记下了/.test(a.text), a.text);
+  // 打电话属社交类，口气放软后不再念"记下了"，只要确认了这件事和钟点就算
+  ok('回复说记下了', /记下了|给家里人打电话/.test(a.text) && /20:00/.test(a.text), a.text);
 
   // 已经记上了，再让"也计入"：直说已在，不重复记
   const st2 = Object.assign(empty(), {

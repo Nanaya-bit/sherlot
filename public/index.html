@@ -126,6 +126,13 @@ try {
         <span>这一屏只聊天、只动手：不拆词、不画像、不上账。关之前会问你要不要留几段——留下的也只挂在对话里，档案里不会多一个字。</span>
       </div>
       <div class="feed" id="feed"></div>
+      <!-- 拖进来的文件：松手就交给它，不用先去翻资源管理器 -->
+      <div class="drop-zone" id="dropZone" hidden aria-hidden="true">
+        <div class="dz-box">
+          <b>松手就交给它</b>
+          <span>文档 / 表格 / PDF / 代码，20 MB 以内；拖进来就进聊天了</span>
+        </div>
+      </div>
       <div class="composer">
         <div class="quick" id="quick">
           <button data-say="提醒我今天下午三点写上海市经济调研报告">提醒我今天下午三点写上海市经济调研报告</button>
@@ -172,6 +179,13 @@ try {
 
     <!-- 工坊：挑一个模块，把事做完 -->
     <section class="view ws-view" data-view="workshop">
+      <!-- 工坊里拖进来的文件：跟主对话一样，松手就交给这个模块 -->
+      <div class="drop-zone" id="wsDropZone" hidden aria-hidden="true">
+        <div class="dz-box">
+          <b>松手就交给这个模块</b>
+          <span>图片 / Word / PPT / Excel / PDF / 代码，20 MB 以内；只在当前模块里用</span>
+        </div>
+      </div>
       <div class="ws-hall" id="wsHall">
         <div class="ws-intro">
           <p class="ws-kicker">THE WORKSHOP</p>
@@ -442,6 +456,7 @@ try {
 <script src="/js/math.js"></script>
 <script src="/js/md.js"></script>
 <script src="/js/voice.js"></script>
+<script src="/js/drop.js"></script>
 <script src="/js/app.js"></script>
 </body>
 </html>

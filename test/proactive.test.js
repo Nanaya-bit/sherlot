@@ -205,26 +205,101 @@ function main() {
     const APP = fs.readFileSync(path.join(ROOT, 'public/js/app.js'), 'utf8');
     const CSS = fs.readFileSync(path.join(ROOT, 'public/css/style.css'), 'utf8');
 
-    ok('推送每轮只算一次', /ctx\.push = \(eph \|\| wsm \|\| mm\.crisis\.hit\) \? null : proactive\.build\(st, \{ text, mood: mm/.test(SRV));
+    // 一轮只算一次：先起头，后面 chain / 提示词 / 卡片都从这一份取（不再各算各的）
+    ok('推送每轮只算一次', /const pushP = \(eph \|\| wsm \|\| mm\.crisis\.hit\) \? null : pushFor\(st, \{ text, mood: mm/.test(SRV)
+      && /ctx\.push = pushP \? await pushP : null/.test(SRV));
     ok('模型那条路用的是它', /const push = \(ctx && ctx\.push\) \|\| null;/.test(SRV));
-    ok('这一轮不再挂三问（推送已经把话落到实处）', /!wsm && !\(ctx && ctx\.eph\) && !\(ctx && ctx\.push\)/.test(SRV));
+    // 推送已经把事情落到实处：这一轮的三问就地掐掉（判据从 a.push 换成了同一份 keepExact/calendar）
+    ok('这一轮不再挂三问（推送已经把话落到实处）', /const deep = calendar && !a\.push \? ctx\.deep : null/.test(SRV));
     ok('推送进了系统提示', /pushBlock: pushBlock/.test(SRV) && /\$\{pushBlock\}/.test(PRO));
     ok('前端那张卡从事件里来', /send\('serve', \{ actions: v\.actions, push: v\.push \}\)/.test(SRV));
     ok('侧栏不重复推销同一条', /a\.key === 'taste-pick'/.test(SRV));
     ok('推送落进档案（刷新还在）', /st\.servePush = Object\.assign\(\{\}, card, \{ at: store\.nowISO\(\) \}\)/.test(SRV));
     ok('过半天就不再摆着', /12 \* 3600e3/.test(SRV));
-    ok('打开页面时也带上它', /publicState\(\), \{ serve: v\.actions, push: v\.push \}/.test(SRV));
+    // 打开页面（/api/state）时也要把推送卡带上。断言放宽到"这份状态里带了 serve/push"：
+    // 状态现在由 publicStateWithVision() 出（顺手带上"看不看得见图"），
+    // 写死函数名会让一条无关的改动把它踩红。
+    ok('打开页面时也带上它', /serve: v\.actions, push: v\.push/.test(SRV));
     ok('前端初始化就认这个字段', /renderServeBox\(j\.serve \|\| \[\], j\.push \|\| null\)/.test(APP));
     ok('档案里留了这个位置', /servePush: S\(\)\.servePush \|\| null/.test(fs.readFileSync(path.join(ROOT, 'lib/store.js'), 'utf8')));
     ok('本地引擎这条路也接了', /proactive\.build\(state, \{ text, mood: moodRead, now \}\)/.test(OFF));
-    ok('推送那段不交给模型改写（店名会改错）', /const said = a\.push \? a\.text : await wording\.say/.test(SRV));
+    // 有推送的这一轮 keepExact 为真，那句本地话原样发出，不交给模型改写（店名改不起）
+    ok('推送那段不交给模型改写（店名会改错）', /keepExact = !!\(a\.push \|\|/.test(SRV) && /if \(!keepExact && a\.text\) \{/.test(SRV));
     ok('前端渲染推送卡', /renderServeBox\(d\.actions \|\| \[\], d\.push \|\| null\)/.test(APP));
     ok('卡片有样式', /\.push-card\{/.test(CSS) && /\.pc-t\{/.test(CSS));
   }
 
-  console.log('\n主动服务：' + pass + ' 项通过，' + fail + ' 项失败');
-  if (fail) process.exitCode = 1;
-  fs.rmSync(DIR, { recursive: true, force: true });
+  console.log('\n── 8. 规则没认出来，才让模型从清单里选 ──');
+  return hintsPart().then(() => {
+    console.log('\n主动服务：' + pass + ' 项通过，' + fail + ' 项失败');
+    if (fail) process.exitCode = 1;
+    fs.rmSync(DIR, { recursive: true, force: true });
+  });
+}
+
+async function hintsPart() {
+  const llm = require('../lib/llm');
+  const hadAvail = llm.available;
+  const hadChat = llm.chat;
+  let calls = 0;
+  let reply = '';
+  llm.available = () => true;
+  llm.chat = async () => {
+    calls++;
+    if (reply === 'THROW') throw new Error('timeout');
+    return reply;
+  };
+  const ask = async (r, text, st, m) => {
+    reply = r;
+    calls = 0;
+    return proactive.hintsFor(st, { text, mood: m === undefined ? mood.read(text) : m, now: NOW });
+  };
+  const withIds = () => BASE([
+    Object.assign({ id: 'c_sweet' }, { dim: 'interest', title: '对甜点没有抵抗力', detail: '', confidence: 0.85 }),
+    Object.assign({ id: 'c_city' }, { dim: 'location', title: '住在魔都', detail: '', confidence: 0.8 })
+  ]);
+
+  const good = '{"intent":"comfort","taste":{"key":"sugar","clue":"c_sweet"},"city":{"name":"上海","clue":"c_city"}}';
+  const h = await ask(good, '最近总是心里空空的，想找点东西', withIds());
+  eq('规则没认出：模型选的口味和城市被收下', h, {
+    intent: 'comfort', taste: { key: 'sugar', clueId: 'c_sweet' }, city: { name: '上海', clueId: 'c_city' }
+  });
+  eq('这一次确实问了模型', calls, 1);
+
+  const st = withIds();
+  const push = proactive.build(st, { text: '最近总是心里空空的，想找点东西', mood: mood.read('最近总是心里空空的，想找点东西'), now: NOW, hints: h });
+  ok('带上模型的选择后，口味 × 城市接上了', !!push && push.key === 'taste-place' && /上海/.test(push.why), push && push.key);
+  ok('凭据仍是档案里真有的那两条', !!push && /爱吃甜/.test(push.why), push && push.why);
+
+  eq('规则已经认出来了：不问模型', await ask(good, '我心情不太好', BASE([SWEET, SH])), null);
+  eq('规则认出来时一次都没调用', calls, 0);
+  eq('没有情绪也没有需求苗头：不问模型', await ask(good, '今天天气不错', withIds()), null);
+  eq('闲聊一次都没调用', calls, 0);
+  eq('他在问问题：不问模型', await ask(good, '最近心情不好怎么办？', withIds()), null);
+  eq('他在托付日程：不问模型', await ask(good, '明天九点提醒我交报告', withIds()), null);
+  eq('危机句：不问模型', await ask(good, '我不想活了，好累', withIds(), { hit: true, crisis: { hit: true } }), null);
+  eq('危机句一次都没调用', calls, 0);
+
+  eq('不存在的需求被丢掉', await ask('{"intent":"party"}', '最近总是心里空空的，想找点东西', withIds()), null);
+  eq('线索 id 编造的：口味被丢掉', (await ask('{"taste":{"key":"sugar","clue":"nope"}}', '最近总是心里空空的，想找点东西', withIds())), null);
+  eq('城市不在清单里：被丢掉', await ask('{"city":{"name":"火星","clue":"c_city"}}', '最近总是心里空空的，想找点东西', withIds()), null);
+  eq('回的不是 JSON：当没问过', await ask('我觉得是想吃甜的', '最近总是心里空空的，想找点东西', withIds()), null);
+  eq('模型超时或报错：当没问过', await ask('THROW', '最近总是心里空空的，想找点东西', withIds()), null);
+
+  llm.available = () => false;
+  eq('没接模型：不问也不报错', await ask(good, '最近总是心里空空的，想找点东西', withIds()), null);
+
+  llm.available = () => true;
+  const sleepy = await ask('{"intent":"sleep"}', '最近总是睡不踏实', BASE([]), mood.read('最近总是睡不踏实'));
+  eq('"睡不踏实"规则认不出：模型归到睡眠', sleepy, { intent: 'sleep' });
+  const sp = proactive.build(BASE([]), { text: '最近总是睡不踏实', mood: mood.read('最近总是睡不踏实'), now: NOW, hints: sleepy });
+  ok('归到睡眠后，递上睡前那一组', !!sp && sp.key === 'sleep-loop', sp && sp.key);
+  const joy = mood.read('今天好开心');
+  eq('他在高兴：就算模型选了需求也不推',
+    proactive.intentOf('今天好开心', joy, { intent: 'comfort' }), null);
+
+  llm.available = hadAvail;
+  llm.chat = hadChat;
 }
 
 main();

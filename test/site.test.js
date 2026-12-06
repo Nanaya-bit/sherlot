@@ -302,7 +302,10 @@ async function main() {
   const A = fs.readFileSync(path.join(__dirname, '..', 'lib', 'agent.js'), 'utf8');
   const P = fs.readFileSync(path.join(__dirname, '..', 'lib', 'prompts.js'), 'utf8');
   ok('工具声明了 site 参数', /site: '站内搜/.test(T));
-  ok('工具把 site 传给 web.search', /site: site \? site\.id : undefined/.test(T));
+  // 站内那一路照旧带 site；站外那一路改成多路搜索（拆词 + 单搜 + 组合搜）
+  ok('工具把 site 传给 web.search', /site: site\.id/.test(T));
+  ok('站外那一路走多路搜索', /web\.searchMany\(plan/.test(T));
+  ok('拆词用的是这一句 + 档案上下文', /queryKit\.plan\(q, store\.get\(\)/.test(T));
   ok('need 会认站', /sites\.detect\(t\)/.test(N));
   ok('need 会从上文补名字', /sites\.contextQuery/.test(N));
   ok('agent 会把 site 补进模型计划', /args\.site = o\.site/.test(A));

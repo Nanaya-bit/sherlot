@@ -15,10 +15,13 @@ const prompts = require('./lib/prompts');
 const detective = require('./lib/detective');
 const offline = require('./lib/offline');
 const reason = require('./lib/reason');
+// 追问卡收答案：规则认不出来的，让模型读一遍语义（见文件头的取舍）
+const probeJudge = require('./lib/probejudge');
 const agent = require('./lib/agent');
 const tools = require('./lib/tools');
 const serve = require('./lib/serve');
 const proactive = require('./lib/proactive');
+const offer = require('./lib/offer');
 const push = require('./lib/push');
 const extract = require('./lib/extract');
 const office = require('./lib/office');
@@ -37,10 +40,16 @@ const cf = require('./lib/conflict');
 const persona = require('./lib/persona');
 const workshop = require('./lib/workshop');
 const attach = require('./lib/attach');
+// 看图：主模型看不见时，先用看图模型转成文字；两样都没有就老实说看不到
+const vision = require('./lib/vision');
+const ocr = require('./lib/ocr');
 const verify = require('./lib/verify');
 const asr = require('./lib/asr');
 const mood = require('./lib/mood');
 const careKit = require('./lib/care');
+const kindKit = require('./lib/kind');
+// 落库前对表：模型算错的日子/钟点按原话改回来（见 lib/settle.js）
+const settle = require('./lib/settle');
 const platform = require('./lib/platform');
 const theme = require('./lib/theme');
 // 到点交付物：空着的现补、只有本地那份就让模型再细化（见 lib/payload.js）
@@ -277,6 +286,67 @@ function sse(res) {
   };
 }
 
+/**
+ * 后台回传通道。
+ *
+ * 为什么要有这条：拆词（detective.analyze）是另一次模型调用，跟正文并行跑，
+ * 慢的时候二十几秒才回来。以前这一轮要等它回来才发 done、才 res.end()——
+ * 他已经看到回答了，输入框却还锁着，下一句只能干等。
+ *
+ * 现在正文一出、这一轮就收工；拆词、落线索、推理台这些"收尾"的活走这条
+ * 常驻连接慢慢回。页面上看起来就是：话立刻能接，右侧的推理稍后自己长出来。
+ *
+ * 只回"这一轮结束之后才产生"的事件，所以和 /api/chat 那条流不会打架、不会重复。
+ */
+const liveSinks = new Set();
+
+function liveSse(req, res) {
+  const send = sse(res);
+  const sink = (ev, data) => send(ev, data);
+  liveSinks.add(sink);
+  /*
+   * 先吐一口：Node 会把响应头攒到第一次 write 才发出去，
+   * 不写这一下，客户端那边连"连上了"都不知道（一直挂着，看着像没这回事）。
+   */
+  try { res.write(': live\n\n'); } catch (_) { }
+  // 心跳：中间有代理或者浏览器把空闲连接掐掉的时候，至少看得见一声
+  const beat = setInterval(() => { try { res.write(': ping\n\n'); } catch (_) { } }, 25000);
+  if (beat.unref) beat.unref();
+  const bye = () => {
+    clearInterval(beat); liveSinks.delete(sink);
+    if (process.env.SHERLOT_DEBUG_LIVE) console.warn('[live] 走了一个，还剩 ' + liveSinks.size);
+  };
+  if (process.env.SHERLOT_DEBUG_LIVE) console.warn('[live] 来了一个，现有 ' + liveSinks.size);
+  res.on('close', bye);
+  res.on('error', bye);
+}
+
+/** 后台事件的写入口：几个页面开着就都收到，没人开着就静默丢掉 */
+function bgSend(event, data) {
+  for (const sink of liveSinks) {
+    try { sink(event, data); } catch (_) { }
+  }
+}
+bgSend.stage = () => { };
+bgSend.think = () => null;
+
+/**
+ * 等一件事，但只等到 ms 为止。
+ * 超过就返回 null，让调用方自己决定"先交卷、后补"。
+ */
+function within(p, ms) {
+  // 0 表示"一点都不等"（诊断时用它强制走后台那条路）
+  if (ms <= 0) return Promise.resolve(null);
+  if (!p || typeof p.then !== 'function') return Promise.resolve(null);
+  return new Promise(resolve => {
+    let settled = false;
+    const timer = setTimeout(() => { if (!settled) { settled = true; resolve(null); } }, ms);
+    if (timer.unref) timer.unref();
+    p.then(v => { if (!settled) { settled = true; clearTimeout(timer); resolve(v); } },
+      () => { if (!settled) { settled = true; clearTimeout(timer); resolve(null); } });
+  });
+}
+
 /** 日志里用的短时间戳：11/26 15:00 */
 function stampOf(v) {
   const d = new Date(v);
@@ -285,99 +355,6 @@ function stampOf(v) {
   return `${d.getMonth() + 1}/${d.getDate()} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
-/**
- * 模型给的时间，得对得上他原话。
- *
- * 模型偶尔会把「下午三点」写成 03:00、「今晚八点」落到 08:00、
- * 把「明天」算成今天——到点一响就是假的。
- * 也可能他根本没说几点，模型自己替他挑了个 9:00：那不是记错时间，
- * 是记了一个他没说过的时刻。
- *
- * 原话就在手边，本地解析器逐字读它，比模型稳。所以落库前对一次表：
- *   对得上     原样放行
- *   读出了钟点 用本地的（fix）
- *   只读出哪天 按整天记着、不响铃，等他自己给钟点（vague）
- */
-function auditReminderTime(r, text, send) {
-  if (!r || !text) return r;
-  if (!r.vague && !r.dueAt) return r;
-  let a = null;
-  try { a = offline.auditWhen(text, r.title, r.dueAt, new Date()); }
-  catch (e) { return r; }
-  /*
-   * 模型标成"待定"的（vague），本来整条都不该再验——占位不响铃，改它没意义。
-   * 除非这句话是期限（"下周一之前"）：那是他要它响的全天，不是"等他说钟点"。
-   * 模型判错了这一档，就按期限订正，别让一条死线安静地挂在日历上。
-   */
-  if (r.vague) {
-    if (!(a && a.allDay)) return r;
-    const to = a.dueAt || r.dueAt;
-    if (!to) return r;
-    return Object.assign({}, r, {
-      dueAt: to, untilAt: null, vague: false,
-      allDay: true, deadline: a.deadline || null,
-      leadMinutes: 0, leadAsked: true
-    });
-  }
-  if (!a || a.action === 'ok') {
-    // 时间对得上，但"要写三天"这种尾巴模型常常漏——本地认出来了就补上
-    const patch = {};
-    if (a && a.untilAt && !r.untilAt) patch.untilAt = a.untilAt;
-    /*
-     * 期限（"下周一之前"）：模型可能正好写了 20:00，但不会标"整天"。
-     * 这一档的三样（全天 / 期限原话 / 到点就提）本地补齐，别只改时间不改读法。
-     */
-    if (a && a.allDay && !r.allDay) {
-      Object.assign(patch, { allDay: true, deadline: a.deadline || null, leadMinutes: 0, leadAsked: true });
-    }
-    return Object.keys(patch).length ? Object.assign({}, r, patch) : r;
-  }
-
-  if (a.action === 'fix') {
-    console.warn('[agenda] 时间按原话订正：' + stampOf(r.dueAt) + ' → ' + stampOf(a.dueAt) + '｜' + r.title);
-    const fixed = Object.assign({}, r, { dueAt: a.dueAt });
-    if (a.allDay) {
-      // 期限：整天的事，不留"到哪天结束"的尾巴，也不写某个钟点
-      Object.assign(fixed, {
-        allDay: true, deadline: a.deadline || null,
-        leadMinutes: 0, leadAsked: true, vague: false, untilAt: null
-      });
-      return fixed;
-    }
-    // 跨天的事：本地认出了终点就用本地的；没认出就别动模型给的尾巴
-    if (a.untilAt) fixed.untilAt = a.untilAt;
-    // 尾巴跑到开头前面去了（改期改错了方向）：这条尾巴没有意义
-    if (fixed.untilAt && new Date(fixed.untilAt).getTime() <= new Date(fixed.dueAt).getTime()) {
-      delete fixed.untilAt;
-    }
-    return fixed;
-  }
-
-  /*
-   * 「明天交报告」——日子他给了，钟点他没给。
-   * 按整天记着：日历上占住那天，到点不响铃。等他自己说"下午三点"。
-   */
-  if (send) {
-    send('notice', {
-      text: '「' + String(r.title || '').slice(0, 20) + '」这句里没说几点，我先按整天记着，不响铃——想定几点，跟我说一声。'
-    });
-  }
-  return Object.assign({}, r, {
-    dueAt: a.dueAt,
-    untilAt: null,
-    vague: true,
-    leadMinutes: null,
-    leadAsked: true,
-    payload: null,
-    payloadStatus: 'idle'
-  });
-}
-
-/**
- * 把一次分析结果落库并推给前端（本地/大模型共用）
- * 顺序很重要：先推"拆词 + 分路 + 合流"让推理台立刻亮起来，
- * 再一条条盖线索章，最后挂追问卡。
- */
 /**
  * 上一句问过的"还想知道"（打什么球、明天几点、什么水平）：他答一句就补一格。
  *
@@ -388,33 +365,31 @@ function auditReminderTime(r, text, send) {
  * 返回 null 表示"没答，接着往下走"；返回 { asst } 表示这一轮到此为止。
  */
 async function answerDeep(text, send, st, mm, at) {
-  // 这一轮他答的可能只是"下午四点"：判"这是不是一件事"要看他最初那句话
-  const src = String(st.deep.src || '') || text;
   const d = deepen.turn(st.deep, text, at || new Date(), st);
   if (!d) {
     store.clearDeep();
     return null;
   }
-  // 答上了（或还要再问一轮）才算问过；一句作废的不算，下次同话题还能再问
-  store.clearDeep({ keepTopic: !!d.session || (d.clues || []).length > 0 });
-  if (d.mute) store.muteDeep(d.mute);
-  if ((d.clues || []).length || d.reminder) {
-    await applyAnalysis({
-      text, keywords: [], branches: [], cross: [], deep: [],
-      clues: d.clues || [],
-      reminders: d.reminder ? [d.reminder] : []
-    }, send, st, { text, engine: 'local', agendaText: src, mood: mm });
+  const saved = d.reminder
+    ? commitAgenda([d.reminder], send, st, { text, now: at, resolved: true }) : null;
+  // 如果日期未通过或档案未写入，保留这一问，让用户能更正或重试。
+  if (!saved || saved.ok) {
+    store.clearDeep({ keepTopic: !!d.session || (d.clues || []).length > 0 });
+    if (d.mute) store.muteDeep(d.mute);
+    if ((d.clues || []).length) {
+      await applyAnalysis({ clues: d.clues }, send, st, { text, engine: 'local', mood: mm });
+    }
+    if (d.session) store.setDeep(d.session);
   }
-  if (d.session) store.setDeep(d.session);
-  const asst = d.line ? await speakLine(d.line, send, st, { about: text }) : null;
+  const line = saved && !saved.ok ? saved.line : [d.line, saved?.line].filter(Boolean).join('\n\n');
+  const asst = line ? (saved ? await speakLocal(line, send, st) : await speakLine(line, send, st, { about: text })) : null;
+  if (saved?.ok) prepareAgenda(saved, st, send);
   send('done', { state: store.publicState() });
   return { asst };
 }
 
 async function applyAnalysis(a, send, st, ctx) {
   const text = (ctx && ctx.text) || '';
-  // 判断"这是不是日程"用带上下文的那句，写入档案的仍是用户原话
-  const judgeText = (ctx && ctx.agendaText) || text;
   const engine = (ctx && ctx.engine) || 'local';
 
   if (a.keywords && a.keywords.length) {
@@ -468,7 +443,7 @@ async function applyAnalysis(a, send, st, ctx) {
   }
 
   if (clueIds.length) {
-    const lastUser = [...st.messages].reverse().find(m => m.role === 'user');
+    const lastUser = userMsgOf(st, ctx);
     if (lastUser) {
       lastUser.clues = Array.from(new Set([...(lastUser.clues || []), ...clueIds]));
       store.save();
@@ -478,7 +453,7 @@ async function applyAnalysis(a, send, st, ctx) {
 
   // 追问：只挂一张，且不会追着同一件事问第二遍。
   // 情绪很重或危机时不挂——他刚说"撑不住了"，你转头问"哪个方向"，那口气就断了。
-  const noProbe = ctx && ((ctx.mood && (ctx.mood.crisis.hit || ctx.mood.level === 'heavy')) || ctx.vent || ctx.fact || ctx.push);
+  const noProbe = ctx && (ctx.noProbe || (ctx.mood && (ctx.mood.crisis.hit || ctx.mood.level === 'heavy')) || ctx.vent || ctx.fact || ctx.push);
   let probe = null;
   if (!noProbe && a.probe && a.probe.question && PROBE_KEYS.has(a.probe.key)) {
     // 模型不一定给出"这是调研报告还是学位论文"，用本地词表补上，
@@ -512,7 +487,7 @@ async function applyAnalysis(a, send, st, ctx) {
   if ((a.keywords || []).length) {
     rsn = store.addReasoning({
       text, engine,
-      messageId: (() => { const u = [...st.messages].reverse().find(m => m.role === 'user'); return u ? u.id : null; })(),
+      messageId: (userMsgOf(st, ctx) || {}).id || null,
       keywords: a.keywords || [],
       branches: (a.branches || []).map(b => Object.assign({}, b, {
         clueId: (() => {
@@ -527,125 +502,164 @@ async function applyAnalysis(a, send, st, ctx) {
     });
   }
   if (rsn) send('reasoning_done', { reasoning: rsn });
+}
 
-  /*
-   * 日程：模型偶尔会把"今天好累""明天有组会"也当成日程，或者同一件事每轮都报一遍。
-   * 落库前统一过闸：不是安排的不记，已经记过的就地改期，不新增。
-   *
-   * 还有一处必须兜住：模型可能只顾着接情绪，把同一句里的日程漏了。
-   * 情绪被听见了、事情没记上，是这轮最常见的"多任务互相覆盖"。
-   * 所以模型没给 reminders 时，让本地内核再判一次；判得出来就补一条。
-   */
-  let remList = Array.isArray(a.reminders) ? a.reminders.slice() : [];
-  // 真记下了一条日程，就说明"还等他补时间"的那条已经过去了，别再挂着
-  if (remList.length && store.get().pending) store.clearPending();
-  if (!remList.length && text) {
-    /*
-     * 指代上一句的说法（"把这一项也计入日程中"）自己不带时间，
-     * 要记的是上文那件事；不然本地兜底也解析不出东西，只能干看着。
-     */
-    const pointing = judgeText && judgeText !== text && agenda.POINT_BACK.test(text);
-    const src = pointing ? String(judgeText).split('｜')[0] : text;
-    const local = offline.remindersOf(src, new Date());
-    if (local.length) {
-      remList = local;
-      // 指代上一句时补的是同一件事，别再说"又记了一件新的"
-      if (!pointing) send('notice', { text: '这句里还交代了一件事，我单独记下了。' });
-    }
+/**
+ * 这条分析是给哪句用户话的。
+ *
+ * 正常一轮就是"最后一条用户消息"；但收工后才补的那种，他可能已经接着说下一句了，
+ * 再照"最后一条"找，线索会挂到新气泡上。所以调用方带了 id 就按 id 找。
+ */
+function userMsgOf(st, ctx) {
+  const id = ctx && ctx.userId;
+  if (id) {
+    const hit = (st.messages || []).find(m => m.id === id);
+    if (hit) return hit;
   }
-  const taken = [];
-  /*
-   * 「三周后交报告」：这句话的时间只到"一段"这一级，不是一个日子。
-   * 模型（或任何一层）要是已经把它折算成了某天，在这儿拉回来：
-   * 按他说的那一段占住，标成"还没定"，别拿一个自己算出来的日期去响铃。
-   * 只看他这一句（text）——补时间那一轮 text 是"12月17号十点"，
-   * 别拿上文的"三周后"把刚定下来的日子又推回一段里去。
-   */
-  const fuzzy = text ? offline.fuzzyWindowOf(text, new Date()) : null;
-  for (const raw of remList) {
-    let r = fuzzy ? Object.assign({}, raw, {
-      dueAt: fuzzy.from.toISOString(),
-      untilAt: fuzzy.to.toISOString(),
-      vague: true,
-      payload: null,
-      leadMinutes: null,
-      leadAsked: true
-    }) : raw;
-    /*
-     * 一段事（"写三天""25号到30号出差"）模型常常只写开头那一刻，把时长丢了。
-     * 只看他这一句，把终点补回来——不然日历只标第一天，到点也只响一个点。
-     * 只补唯一的一条：一句话里两件事时，终点属于哪件说不准。
-     */
-    if (!r.vague && r.dueAt && !r.untilAt && remList.length === 1 && text) {
-      const end = offline.spanEnd(text, new Date(r.dueAt), new Date());
-      if (end) r.untilAt = end.toISOString();
-    }
-    // 时间和他原话对不上（算错钟点 / 算错日子 / 替他挑了个他没说的钟点）→ 在这儿拦住
-    r = auditReminderTime(r, text, send);
-    const v = agenda.judge(judgeText, r, [...(st.reminders || []), ...taken], new Date());
-    if (!v.ok) {
-      console.warn('[agenda] 没记这条：' + v.reason + '｜' + r.title);
-      continue;
-    }
-    // 同一句话里两件事互相判重（模型偶尔把一件拆成两条）：只刷新卡片，不再新增
-    if (v.dup === 'skip') {
-      send('reminder_update', { reminder: v.item });
-      continue;
-    }
-    // 这句里说了"提前一小时"就用他说的；没说就留空，回头问他一句
-    const saidLead = agenda.leadOf(judgeText);
-    const lead = (r.leadMinutes === undefined || r.leadMinutes === null)
-      ? saidLead
-      : agenda.clampLead(r.leadMinutes);
-    const hasPayload = !!r.payload;
-    const item = store.addReminder(Object.assign({}, r, {
-      // 模型给的类别只当"猜"：本地的词表和学过的说法先说话，认不出才轮到它
-      catGuess: r.cat,
-      cat: undefined,
-      leadMinutes: lead,
-      leadAsked: lead != null ? true : !!r.leadAsked,
-      /*
-       * 交付物状态三种：
-       *   local      —— 本地按这件事拆的（能用，模型在线时还能再细化）
-       *   ready      —— 模型按他这个人写的，成品
-       *   generating —— 还没有，等下面补
-       * 别把 local 一律抬成 ready，抬了模型就再也没机会接手。
-       */
-      payloadStatus: r.vague ? 'idle'
-        : (hasPayload ? (r.payloadStatus === 'local' ? 'local' : 'ready') : 'generating')
-    }), { settle: !!(ctx && ctx.settle) });
-    taken.push(item);
-    // 他给了具体时间：之前占着这一天的那条已经被收走了，让前端把日历上的格子撤掉
-    if (item.__absorbed) {
-      for (const id of item.__absorbed) send('reminder_remove', { id });
-    }
-    const dup = item.__dup;
-    if (dup === 'skip') {
-      // 同一件事、同一个时间：这条早就记着了，只把卡片刷新一下
-      send('reminder_update', { reminder: item });
-      // 早就记着的那条要是还空着（老版本卡的 generating），趁这一轮补上
-      await payload.ensure(item, st, send);
-      continue;
-    }
-    send(dup === 'update' ? 'reminder_update' : 'reminder', { reminder: item });
-    // 还没定提前量：问一句。只问一次，问过就不再缠着。
-    // 预测性日程不问——它连几点都还没定，问"提前多久"没有意义。
-    if (item.leadMinutes == null && !item.leadAsked && !item.vague) {
-      store.updateReminder(item.id, { leadAsked: true });
-      const opts = agenda.leadOptions(item.dueAt);
-      send('ask_lead', {
-        reminder: item,
-        options: opts.map(m => ({ minutes: m, label: agenda.leadText(m) }))
-      });
-    }
-    /*
-     * 交付物：'local' 是落库时按类别现拆的那一份（能看、能用），但不是终点——
-     * 模型在线时按他这个人再细化一层；空着的（generating）就在这儿补上。
-     */
-    await payload.ensure(item, st, send);
+  return [...(st.messages || [])].reverse().find(m => m.role === 'user') || null;
+}
+
+/**
+ * 这句话里有没有"已经记进日历"的回执。
+ *
+ * 模型那条路根本不落日程（能落日程的句子会被闸门拦到本地），
+ * 所以它嘴上的"记下了：12/10 下午三点"必然是空话——
+ * 他转头打开记事簿，什么都没有。这里认出来，当场更正一句。
+ */
+function claimsScheduleWrite(text) {
+  const sents = String(text || '').split(/[。！？\n]/).map(s => s.trim()).filter(Boolean);
+  return sents.some(s =>
+    (/^(?:记(?:下|上|好|进)了?|已经?记|帮你记)/.test(s) && /(?:日历|日程|提醒|待办|本子)/.test(s))
+    || /^(?:记(?:下|上)了?)\s*[：:，,]?\s*(?:今天|明天|后天|大后天|下周|这周|周末|周[一二三四五六日天]|\d{1,2}\s*[月/号])/.test(s)
+    || /(?:定在|改到|改在|挪到|推迟到)\s*(?:今天|明天|后天|大后天|\d{1,2}\s*[月/号]|周[一二三四五六日天]|\d{1,2}\s*[:：]\s*\d{1,2})/.test(s));
+}
+
+const CLAIM_FIX = '\n\n更正一句：这条其实没落进日历，刚才只是顺着话说了。你给个日子和钟点——「12/10 15:30 表彰大会」这样——我这次直接记进去。';
+
+const AGENDA_SAVE_FAILED = '日程没存进本地档案，日历没有改动。请稍后重试。';
+
+// 手动录入允许记未定时间和过去的事，但不允许提交无效的时间值。
+function reminderDate(value) {
+  if (value == null || value === '') return null;
+  if (typeof value !== 'string') return undefined;
+  const d = new Date(value);
+  return Number.isFinite(+d) ? d.toISOString() : undefined;
+}
+
+function commitReminderRequest(res, change) {
+  const tx = store.commitReminders(() => {
+    const value = change();
+    store.syncPending();
+    return value;
+  });
+  if (!tx.ok) {
+    json(res, 503, { error: AGENDA_SAVE_FAILED });
+    return null;
   }
-  // 这一轮落了新日程：挂在同一件事上的旧问法该收了，别再追着问
-  store.syncPending();
+  return tx;
+}
+
+function agendaSource(text, normalized) {
+  return normalized !== text && agenda.POINT_BACK.test(text) && !agenda.TIME.test(text)
+    ? normalized.split('｜')[0] : normalized;
+}
+
+// 模型只为能唯一对回原话的事项补分类。标题、时刻、跨度和其余内容都以本地候选为准。
+function modelAgendaHints(tasks, proposals) {
+  const hints = new Map();
+  for (const raw of proposals || []) {
+    const title = agenda.norm(raw.title);
+    if (title.length < 2 || !raw.cat) continue;
+    const exact = tasks.filter(t => agenda.norm(t.title) === title);
+    const matched = exact.length ? exact : tasks.filter(t => agenda.norm(t.title).includes(title));
+    if (matched.length !== 1 || !matched[0].review) continue;
+    if (hints.has(matched[0].title) && hints.get(matched[0].title) !== raw.cat) hints.set(matched[0].title, '');
+    else hints.set(matched[0].title, raw.cat);
+  }
+  return hints;
+}
+
+/** 落库前对表：模型给的时间要对得上原话（规则在 lib/settle.js）。 */
+function auditReminderTime(r, text, now, send) {
+  return settle.time(r, text, now || new Date(), send);
+}
+
+/** 候选、提交和回执分开；不在确认前等待额外的交付物生成。 */
+function commitAgenda(reminders, send, st, ctx) {
+  const judgeText = ctx.agendaText || ctx.text || '';
+  const now = ctx.now || new Date();
+  const proposed = Array.isArray(reminders) ? reminders.filter(Boolean) : [];
+  const rejects = [];
+  const ready = [];
+  function add(r) {
+    const v = agenda.judge(judgeText, r, [], now, { resolved: !!ctx.resolved });
+    if (v.ok) ready.push(r);
+    else rejects.push(v.reason);
+  }
+  for (const r of proposed) add(auditReminderTime(r, judgeText, now, send));
+  const rejected = rejects.includes('past-due')
+    ? (ready.length ? '另有一条的时间已经过了，没有登记，也没有改日期。'
+      : '你说的那个时间已经过了，这条没有登记，也没有替你改日期。要记的话，请给一个新的时间。')
+    : (ready.length ? '另有一条没能核对出时间或事项，没有登记。'
+      : '这条日程没有登记：没核对出可用的时间或事项。请再确认一下。');
+  if (!ready.length) {
+    if (ctx.resolved || (rejects.length && agenda.storable(judgeText))) {
+      return { entries: [], line: rejected, ok: false };
+    }
+    return { entries: [], line: '', ok: !rejects.length };
+  }
+
+  if (send.stage) send.stage('save', '正在保存日程');
+  const tx = store.commitReminders(() => {
+    const entries = new Map();
+    for (const r of ready) {
+      const lead = r.leadMinutes == null ? agenda.leadOf(judgeText) : agenda.clampLead(r.leadMinutes);
+      const item = store.addReminder({
+        ...r,
+        // 模型只提供类别建议，用户学过的分类和本地词表优先。
+        catGuess: r.cat, cat: undefined,
+        leadMinutes: lead, leadAsked: lead != null || !!r.leadAsked,
+        payloadStatus: r.vague ? 'idle' : r.payload
+          ? (r.payloadStatus === 'local' ? 'local' : 'ready') : 'generating'
+      }, { settle: !!ctx.settle });
+      if (!item || entries.has(item.id)) continue;
+      const kind = item.__dup;
+      const askLead = !item.vague && item.leadMinutes == null && !item.leadAsked;
+      if (askLead) store.updateReminder(item.id, { leadAsked: true });
+      entries.set(item.id, { item, kind, askLead, clocked: r.clocked, absorbed: [...(item.__absorbed || [])] });
+    }
+    if (ctx.consumePending) store.clearPending();
+    if (ctx.follow && (entries.size || !ctx.follow.quiet)) store.setPending(ctx.follow);
+    store.syncPending();
+    return [...entries.values()];
+  });
+  if (!tx.ok) return { entries: [], line: AGENDA_SAVE_FAILED, ok: false, saveFailed: true };
+
+  const entries = tx.value;
+  const lines = [];
+  for (const [i, e] of entries.entries()) {
+    const { item, kind, askLead, absorbed } = e;
+    for (const id of absorbed) send('reminder_remove', { id });
+    send(kind ? 'reminder_update' : 'reminder', { reminder: item, registered: true });
+    if (askLead) send('ask_lead', {
+      reminder: item, options: agenda.leadOptions(item.dueAt).map(m => ({ minutes: m, label: agenda.leadText(m) }))
+    });
+    if (item.vague) {
+      const where = agenda.isSpan(item)
+        ? offline.spanPhrase(item, now, false).line : offline.fmtDayWord(new Date(item.dueAt), now) + '全天';
+      lines.push(`${kind === 'skip' ? '日历里已经有' : '已记进日历'}：${where} · ${item.title}。还没定几点，先不响铃。`);
+    } else if (kind === 'skip') lines.push(offline.alreadyLine(item, now));
+    else lines.push(offline.reminderLine({ ...item, clocked: e.clocked }, new Date(item.dueAt), now, false, i > 0));
+  }
+  if (rejects.length) lines.push(rejected);
+  return { entries, line: lines.join('\n\n'), ok: true };
+}
+
+function prepareAgenda(result, st, send) {
+  for (const { item, kind } of result.entries) {
+    if (kind === 'skip') continue;
+    payload.ensure(item, st, send).catch(e => console.warn('[deliverable] 准备失败：', e.message));
+  }
 }
 
 /** 把本地引擎的一句话拆解成统一的分析结构（模型失败时兜底） */
@@ -664,6 +678,7 @@ function localAnalysis(text, st, opt) {
     probe: rs.probe || null,
     reminders: r.reminders || [],
     pending: r.pending || null,
+    push: r.push || null,
     mood: r.mood,
     summary: r.summary
   };
@@ -680,17 +695,89 @@ function agendaContext(text, st) {
   return agenda.contextFor(text, (st && st.messages) || []);
 }
 
-/** 把上传的文件读成模型能吃的上下文；重启后内存里的正文没了，就从磁盘再解一次 */
-function fileContext(file, fileId, opt) {
+/**
+ * 这份文件的正文。
+ *
+ * 优先用上传时存在内存里的那份；重启之后内存清空了，就回磁盘再解一次。
+ * 图片没有"正文"可解——但本机能认字（lib/ocr.js），现场再认一次，
+ * 免得重启前传进来的一张截图，重启后忽然变成"读不到内容"。
+ */
+function textOfFile(file) {
   if (!file) return '';
-  let text = store.getFileText(fileId);
+  let text = store.getFileText(file.id);
   if (text == null && file.path) {
     try {
       const r = extract.extractFile(file.path);
       if (r.ok) text = r.text;
     } catch (_) { }
   }
-  return attach.context(file, text, opt);
+  if ((text == null || !String(text).trim()) && attach.isImage(file) && file.path && ocr.windows()) {
+    try {
+      const oc = ocr.read(file.path);
+      if (oc.ok) text = oc.text;
+    } catch (_) { }
+  }
+  return String(text == null ? '' : text);
+}
+
+/** 把上传的文件读成模型能吃的上下文 */
+function fileContext(file, fileId, opt) {
+  if (!file) return '';
+  return attach.context(file, textOfFile(file), opt);
+}
+
+/**
+ * 后台问一句"这个模型到底看不看得见图"，结论记进 config 缓存。
+ *
+ * 名字上就能认出来的（deepseek / glm-4v / qwen-vl…）直接按名字定，不烧调用；
+ * 认不出的才真发一张纯红小图问颜色。整个流程不挡任何请求——
+ * 一次问不出来就算了，下一次仍按名字判断（宁可说看不到，也不假装看过）。
+ */
+let visionProbing = null;
+function warmVision(cfg) {
+  try {
+    if (!cfg || !llm.available()) return;
+    const model = String(cfg.model || '');
+    if (!model) return;
+    const cache = cfg.visionProbe;
+    if (cache && cache.model === model && cache.baseUrl === String(cfg.baseUrl || '')
+      && typeof cache.ok === 'boolean') return;
+
+    const known = vision.byName(model);
+    if (known !== null) {
+      cfg.visionProbe = { model, baseUrl: String(cfg.baseUrl || ''), ok: known, src: 'name', at: new Date().toISOString() };
+      store.save();
+      return;
+    }
+    if (visionProbing) return;
+    visionProbing = vision.probe(cfg).then(r => {
+      if (!r || typeof r.ok !== 'boolean') return;
+      cfg.visionProbe = {
+        model, baseUrl: String(cfg.baseUrl || ''), ok: r.ok,
+        src: 'probe', why: r.reason, at: new Date().toISOString()
+      };
+      store.save();
+    }).catch(() => { }).finally(() => { visionProbing = null; });
+  } catch (_) { /* 探测失败不该影响别的 */ }
+}
+
+/**
+ * 给前端的状态里，config.vision 要带上"能不能看图"这句结论。
+ * 单抽出来是因为三个地方（初始状态、上传回执、保存设置）都得给同一份，
+ * 少给一处，界面上的提示就会前后矛盾。
+ */
+function publicStateWithVision() {
+  const pub = store.publicState();
+  pub.config = Object.assign({}, pub.config, {
+    /*
+     * 除了"模型看不看得见"，还要把"本机能不能认字"一起说出去：
+     * 纯文本模型 + 系统识别 = 截图照样能读（只是读不了画面）。
+     */
+    vision: Object.assign({}, pub.config.vision, vision.summary(store.get().config, {
+      ocrReady: ocr.windows()
+    }))
+  });
+  return pub;
 }
 
 /** 每条消息的反馈 + 现在还能为他做什么，一起推给前端 */
@@ -987,6 +1074,72 @@ async function rewriteSolve(opts) {
 }
 
 /**
+ * 这一轮说话的口气：这批日程全在生活 / 健康 / 社交里就放软（沉重的事放平稳），否则 null。
+ * 他这一句在难受（情绪已命中，含危机）时不叠这一层，由情绪那一块说话。
+ * items：日程对象或标题字符串。
+ */
+function catToneOf(items, st, mm) {
+  if (mm && mm.hit) return null;
+  return kindKit.toneOf(items, { clues: st.clues, hints: st.catHints });
+}
+
+/** 模型回复前：这句话里要记的事是什么类，本地先看一眼（日程还没入库，只能按标题现算） */
+function catToneOfText(text, st, mm) {
+  const now = new Date();
+  let items = offline.remindersOf(text, now);
+  if (!items.length) {
+    const ask = offline.clockAsk(text, now);
+    if (ask && ask.title) items = [ask.title];
+  }
+  return catToneOf(items, st, mm);
+}
+
+/**
+ * 动手阶段那句人话。
+ * 联网就把真正要搜的词说出来（"正在联网搜索 上海 学区房"），
+ * 别让人对着「正在读你这句话」干等十几秒，还以为我在慢慢读他的字。
+ */
+function planLabel(plan, qs) {
+  const names = (plan || []).map(x => x && x.name).filter(Boolean);
+  if (qs && qs.length) return '正在联网搜索 ' + qs.join('、');
+  if (names.includes('web_fetch')) return '正在读这个网页';
+  if (names.includes('file_extract')) return '正在读这份文件';
+  if (names.includes('disk_space') || names.includes('sys_info')
+    || names.includes('battery') || names.includes('processes')) return '正在看这台机器';
+  if (names.includes('open_app') || names.includes('open_path')) return '正在打开';
+  if (names.includes('clipboard_write')) return '正在放进剪贴板';
+  if (names.includes('office_make')) return '正在做文件';
+  return '去外面查一下';
+}
+
+/**
+ * 模型这一轮为什么没接上：说清原因，别只留一句"没接上"。
+ *
+ * 最常见的是账号那边的事——余额不足（402）、Key 失效（401）。
+ * 这两种和"这句话难不难"一点关系都没有，可用户看到的是一句"记下了"，
+ * 就以为 AI 认不出他说的话。
+ */
+function llmHint(e) {
+  const msg = String((e && e.message) || '');
+  if (e && e.status === 402) {
+    return '模型账户余额不足（是账号那边的事，不是你这句的问题）。充值后不用重启，下一句就能用；这一轮我先用本地引擎接你。';
+  }
+  if (/insufficient_balance|insufficient.?quota|balance/i.test(msg)) {
+    return '模型账户余额不足（是账号那边的事，不是你这句的问题）。这一轮我先用本地引擎接你。';
+  }
+  if (e && e.status === 401) {
+    return '模型的 Key 没通过验证（可能过期或被停用）。去设置里换一把，这一轮我先用本地引擎接你。';
+  }
+  if (e && e.status === 429) {
+    return '模型这会儿被限流了，稍等十几秒再发一次；这一轮我先用本地引擎接你。';
+  }
+  if (e && e.code === 'FIRST_BYTE') {
+    return '模型迟迟没开口（档案厚的时候会这样）。这一轮我先用本地引擎接你，下一句通常就正常了。';
+  }
+  return '';
+}
+
+/**
  * 这一轮给模型的情绪块。
  * 旁路（本子合上）里不带任何旧事——但很重或危机时不能装没看见，
  * 只给"怎么接住"，不给"他以前怎样"。
@@ -1020,6 +1173,8 @@ async function llmTurn(text, send, st, ctx) {
   const wsm = (ctx && ctx.ws) ? workshop.get(ctx.ws) : null;
   const mm = (ctx && ctx.mood) || null;
   const care = careBlockOf(mm, st, eph, text);
+  // 生活 / 健康 / 社交的事：口气放软一层。旁路和工坊不记日程，不加。
+  const toneBlock = (eph || wsm) ? '' : persona.catToneNote(catToneOfText(text, st, mm));
   /*
    * 主动服务：他说"心情不太好"，档案里记着「嗜甜」「在上海」——
    * 那就别只给一句安慰，把具体的东西摆上来。本地引擎那条路同理（offline.respond）。
@@ -1027,9 +1182,15 @@ async function llmTurn(text, send, st, ctx) {
    */
   const push = (ctx && ctx.push) || null;
   const pushBlock = push ? proactive.block(push) : '';
+  // 他说"够了"：这一轮不许再递新东西，也不许再问"要不要…"，只收一句
+  const chainBlock = (ctx && ctx.chain && ctx.chain.note)
+    ? `【这一轮他把推送叫停了】\n上一轮递的那件他已经不要了。这一轮不要递任何新东西，不要再问"要不要…"，`
+      + `只用一句话收住（意思参照：「${ctx.chain.note}」），然后照常接他这句话。`
+    : '';
   // 旁路取这一轮的临时对话；工坊取本模块自己的对话；两者都不带旧档案
   const src = eph ? store.ephMessages() : store.visibleMessages();
-  const history = src.slice(-10).map(m => ({
+  // 只带最近八句：十句里后两句往往只是前半段的回声，换来的只是更长的首字等待
+  const history = src.slice(-8).map(m => ({
     role: m.role === 'user' ? 'user' : 'assistant',
     content: m.content
   }));
@@ -1038,12 +1199,57 @@ async function llmTurn(text, send, st, ctx) {
   // 追问由本地内核先定（几毫秒），这样正文里问的那一句和卡片上的一致
   const pre = (eph || wsm) ? null : reason.reason(text, st);
 
-  // 图片：能附就真的附上去，让它直接看图；附不上去就明说"没看到图"
-  const img = (file && attach.isImage(file))
-    ? attach.withImage(history, file)
-    : { messages: history, attached: false, reason: '' };
+  /*
+   * 图片：三种下场（见 lib/vision.js）。
+   *  ① 主模型能看      → 原图作为多模态消息附上去；
+   *  ② 看不了但配了看图模型 → 先让它把图转成文字，再当附件正文交过去；
+   *  ③ 两样都没有      → 不附图，并在提示里说清"你看不到"，
+   *     免得它对着看不见的图编一段像模像样的答案。
+   *
+   * 为什么不能只看网关有没有报错：纯文本模型收下 image_url 照样回 200，
+   * 心里却知道"图片不受支持"——看着成功，其实一个字都没看见。
+   */
+  const cfgNow = (st && st.config) || {};
+  let img = { messages: history, attached: false, reason: '' };
+  let seen = '';
+  let seenFrom = '';
+  if (file && attach.isImage(file)) {
+    /*
+     * ① 模型自己能看图 → 原图发过去，读得最准。
+     */
+    if (vision.canSee(cfgNow) && attach.visionReady(file)) {
+      img = attach.withImage(history, file);
+    }
+    /*
+     * ② 模型看不见（或这张图的格式它不收）：先用配好的看图模型转文字，
+     *   ③ 没配看图模型，就用上传时本机认出来的字（lib/ocr.js）。
+     *
+     * 第三条是这一轮补的：以前走到这里只剩"我读不到这张图"，
+     * 可那张图在上传时其实已经把字认出来了——只是没人去取。
+     */
+    if (!img.attached) {
+      if (vision.hasProxy(cfgNow) && attach.visionReady(file)) {
+        if (send.stage) send.stage('see', '正在读这张图');
+        const px = await vision.transcribe(file, cfgNow);
+        if (px.ok) { seen = px.text; seenFrom = 'model'; }
+        else img.reason = px.reason;
+      }
+      if (!seen) {
+        const local = textOfFile(file).trim();
+        if (local) { seen = local; seenFrom = 'ocr'; }
+      }
+      if (!seen) {
+        img.reason = attach.visionReady(file) ? '当前模型读不到图像输入' : attach.reasonOf(file);
+      }
+    }
+  }
   const blockSee = file ? fileContext(file, file.id, { limit, vision: true }) : '';
-  const blockBlind = file ? fileContext(file, file.id, { limit, vision: false, reason: img.reason }) : '';
+  const blockRead = file ? fileContext(file, file.id, {
+    limit, read: seen, source: seenFrom, model: String(cfgNow.model || '')
+  }) : '';
+  const blockBlind = file ? fileContext(file, file.id, {
+    limit, vision: false, reason: img.reason, model: String(cfgNow.model || '')
+  }) : '';
 
   const build = (block) => [{
     role: 'system',
@@ -1063,21 +1269,29 @@ async function llmTurn(text, send, st, ctx) {
           toolBlock: (ctx && ctx.toolModel) || '',
           fileBlock: block,
           serveBlock: serve.digest(st),
-          pushBlock: pushBlock,
-          moodBlock: care
+          pushBlock: pushBlock + (chainBlock ? '\n\n' + chainBlock : ''),
+          moodBlock: care,
+          toneBlock: toneBlock
         })
   }];
 
-  let messages = build(img.attached ? blockSee : (file ? blockBlind : (ctx && ctx.fileBlock) || '')).concat(img.messages);
+  let messages = build(img.attached ? blockSee : (seen ? blockRead : (file ? blockBlind : (ctx && ctx.fileBlock) || ''))).concat(img.messages);
   const plainMessages = img.attached ? build(blockBlind).concat(history) : null;
 
   // 风格锚点放在最后：系统提示在整段对话的最前面，聊几轮就被历史冲淡，
   // 紧挨着要生成的那句话再提一次，人格才稳得住。
   // 情绪重的时候，把"先接住人"也压进这一行——系统提示再长，也长不过最后这句。
   const moodAnchor = (!wsm && mm && mm.hit) ? mood.anchorLine(mm) : '';
+  /*
+   * 旁路里再加一句：上一轮提过的事已经翻篇。
+   * 旁路不带档案，可这一屏的临时对话还在（不然接不上话）；他上一轮说"明天要开会"，
+   * 后面问吃饭、问睡觉，模型很容易一路围着那件事转，读起来就前言不搭后语。
+   * 这句钉在最靠近生成的位置，比写在长提示词开头的规矩管用。
+   */
+  const ephAnchor = eph ? '｜他这一句是新话头：上一轮那件事已经翻篇，别再往回拉' : '';
   const anchorMsg = {
     role: 'system',
-    content: '〔' + persona.anchor(st.persona) + (moodAnchor ? '｜' + moodAnchor : '') + '〕'
+    content: '〔' + persona.anchor(st.persona) + (moodAnchor ? '｜' + moodAnchor : '') + ephAnchor + '〕'
   };
   messages.push(anchorMsg);
 
@@ -1089,26 +1303,54 @@ async function llmTurn(text, send, st, ctx) {
 
   let full = '';
   let visionSent = !!img.attached;
+  const onDelta = d => { full += d; send('delta', { text: d }); };
+  /*
+   * 首字保险：20 秒还一个字都没有，就掐掉换精简提示再试一次。
+   * 档案越厚，完整提示（九千字上下）越容易让模型在开口前想很久；
+   * 硬等到总超时再兜底，他那边就是两分钟的空气泡，然后一句"记下了"。
+   * 重试用的是 prompts.buildLean：画像只带最近几条，规矩只留最要紧的。
+   */
+  const FIRST_BYTE_MS = Number(process.env.SHERLOT_FIRST_BYTE_MS || 20000);
   try {
-    await llm.stream(messages, d => { full += d; send('delta', { text: d }); }, { temperature: tempFor(wsm), timeout: 120000 });
+    await llm.stream(messages, onDelta, { temperature: tempFor(wsm), timeout: 120000, firstByteMs: FIRST_BYTE_MS });
   } catch (e) {
-    // 少数兼容网关不认"system 排在 user 后面"，去掉锚点重来一次，别让人一句话都收不到
-    if (!full && e.status === 400) {
+    const noFirst = !full && (e.code === 'FIRST_BYTE' || e.code === 'LLM_TIMEOUT');
+    if (noFirst && !eph && !wsm) {
+      try {
+        console.warn('[stream] 首字没赶上（' + e.code + '），换精简提示重试一次');
+        send('notice', { text: '这句想得有点久，我换个短点的路子再答一次' });
+        const leanSystem = {
+          role: 'system',
+          content: prompts.buildLean(st, {
+            probe: pre && pre.probe,
+            toolBlock: (ctx && ctx.toolModel) || '',
+            fileBlock: (file && !img.attached) ? blockBlind : '',
+            moodBlock: care
+          })
+        };
+        await llm.stream([leanSystem].concat(img.messages).concat([anchorMsg]), onDelta,
+          { temperature: tempFor(wsm), timeout: 90000, firstByteMs: 25000 });
+      } catch (e2) {
+        console.warn('[stream] 精简重试也没接上：', e2.message);
+        if (!full) throw e2;
+      }
+    } else if (!full && e.status === 400) {
+      // 少数兼容网关不认"system 排在 user 后面"，去掉锚点重来一次，别让人一句话都收不到
       if (visionSent && plainMessages) {
         // 这个模型不收图：把图放下，按纯文字再问一次（系统提示也换成"没看到图"的版本）
         visionSent = false;
-        send('notice', { text: '这个模型看不了图。我先把图放下，按你打的字来——要它真读图，把模型换成 GLM-4V / Qwen-VL / GPT-4o 这类。' });
+        send('notice', { text: '这个模型看不了图。我先把图放下，按你打的字来——想让它真读图，把它换成 GLM-4V / Qwen-VL / GPT-4o 这类，或者在设置里填一个「看图模型」。' });
         messages = plainMessages.concat([anchorMsg]);
         try {
-          await llm.stream(messages, d => { full += d; send('delta', { text: d }); }, { temperature: tempFor(wsm), timeout: 120000 });
+          await llm.stream(messages, onDelta, { temperature: tempFor(wsm), timeout: 120000 });
         } catch (e2) {
           if (!full && e2.status === 400) {
-            await llm.stream(plainMessages, d => { full += d; send('delta', { text: d }); }, { temperature: tempFor(wsm), timeout: 120000 });
+            await llm.stream(plainMessages, onDelta, { temperature: tempFor(wsm), timeout: 120000 });
           } else throw e2;
         }
       } else {
         console.warn('[stream] 网关不收末尾锚点，退回纯系统提示：', e.message);
-        await llm.stream(messages.slice(0, -1), d => { full += d; send('delta', { text: d }); }, { temperature: tempFor(wsm), timeout: 120000 });
+        await llm.stream(messages.slice(0, -1), onDelta, { temperature: tempFor(wsm), timeout: 120000 });
       }
     } else if (!full) throw e;
     else console.warn('[stream] 中途断开：', e.message);
@@ -1142,8 +1384,24 @@ async function llmTurn(text, send, st, ctx) {
     full += deep.block;
   }
 
-  const asst = store.addMessage({ role: 'sherlot', content: full, engine: 'llm' });
+  /*
+   * 嘴上说"记下了"，日历里却没有——这是最伤人的一种错。
+   * 能落进日历的句子早被闸门拦到本地那条路了，所以模型这边的回执都是空话。
+   * 正文已经流出去了，收不回来；但可以当场更正，并告诉他下一句该怎么说。
+   */
+  if (!eph && !wsm && full.trim() && !(ctx && ctx.agendaIntent) && agenda.TIME.test(text)
+    && claimsScheduleWrite(full)) {
+    for (const c of (CLAIM_FIX.match(/[\s\S]{1,7}/g) || [])) {
+      send('delta', { text: c });
+      await sleep(10);
+    }
+    full += CLAIM_FIX;
+  }
+
+  const asst = store.addMessage({ role: 'sherlot', content: full, engine: 'llm', thinkMs: send.think ? send.think() : null });
   send('message', { message: asst });
+  // 正文说完还没完：拆词、落线索、挂交付物，这一段也要让他知道还在动
+  if (send.stage) send.stage('save', '把这条记进档案');
   markSafety(asst, mm, send);
   if (deep) store.setDeep(deep.session);
 
@@ -1158,8 +1416,26 @@ async function llmTurn(text, send, st, ctx) {
   // 工坊：同样到此为止——只干活，不画像
   if (eph || wsm) return { asst, analysis: null };
 
-  let analysis = await analysisP;
+  /*
+   * 拆词（detective.analyze）是另一次模型调用，从正文开始之前就跟它并行跑着；
+   * 但它要吐一整份 JSON，慢的时候二十几秒。正文早就发出去了，右栏那点推理
+   * 却还压在输入框上——他看得见回答，却接不了下一句。
+   *
+   * 所以这里只给它一小口气：本地规则几毫秒就能补上，模型那条赶不上就先走人，
+   * 剩下的收工之后再补（finishAnalysis 走 /api/live 慢慢回）。
+   * 抄近路有个前提——这条分析只影响"档案怎么记"，不影响他说出去的这句话，
+   * 所以晚一点落盘不会让谁等他。
+   */
+  const ANALYSIS_GRACE = Number(process.env.SHERLOT_ANALYSIS_GRACE || 350);
+  let analysis = await within(analysisP, ANALYSIS_GRACE);
   let engine = 'llm';
+  if (!analysis && analysisP) {
+    // 赶不上：先不落档，等后台补（搁在这儿跑会把这轮的收尾一起拖住）
+    return {
+      asst, analysis: null,
+      after: () => finishAnalysis(analysisP, text, st, ctx)
+    };
+  }
   if (!analysis) {
     // 模型只回了话、没给出结构化推理：用本地内核把这句拆一遍，别让档案空着
     analysis = localAnalysis(text, st);
@@ -1172,14 +1448,73 @@ async function llmTurn(text, send, st, ctx) {
   return { asst, analysis };
 }
 
+/**
+ * 后台把拆词补完。
+ *
+ * 走 bgSend：这一轮的 HTTP 已经收了，事件只能从 /api/live 那条常驻连接回去。
+ * 目标消息用 id 钉死——他可能已经接着说下一句了，这时候"最后一条用户消息"
+ * 已经不是这条，照着找会把线索挂到别人的气泡上。
+ */
+async function finishAnalysis(p, text, st, ctx) {
+  let a = null;
+  try { a = await p; } catch (e) { return; }
+  if (!a) return;
+  const base = {
+    text, engine: 'llm',
+    agendaText: ctx && ctx.agendaText,
+    mood: ctx && ctx.mood,
+    conflict: ctx && ctx.conflict,
+    userId: ctx && ctx.userId
+  };
+  try {
+    await applyAnalysis(a, bgSend, st, base);
+  } catch (e) {
+    console.warn('[analysis] 收工后补写失败：', e.message);
+  }
+  /*
+   * 同上：反馈条也要用它。这一轮当时只拿到 null，现在真结果到了，
+   * 补发一条——页面上那张卡是按 messageId 认的，不会插出第二张。
+   */
+  try {
+    emitServe(bgSend, st, Object.assign({}, ctx, { analysis: a, probe: a.probe || (ctx && ctx.probe) || null }));
+  } catch (e) {
+    console.warn('[analysis] 反馈补发失败：', e.message);
+  }
+  try { store.save(); } catch (_) { }
+}
+
+function localTurnOptions(ctx) {
+  return {
+    eph: !!ctx.eph, mood: ctx.mood, chain: ctx.chain || null,
+    agendaText: ctx.agendaText, now: ctx.now, deferAgenda: !ctx.eph, push: ctx.push || null
+  };
+}
+
 async function localTurn(text, send, st, ctx) {
-  const wsm = (ctx && ctx.ws) ? workshop.get(ctx.ws) : null;
+  const wsm = ctx.ws ? workshop.get(ctx.ws) : null;
   // 这句话最后是不是模型改写的：是的话，消息上的引擎标记也照实写
   let voiced = false;
   // 工坊里没配模型：给的是"这道题该怎么拆"的骨架，并且老实说算不到底
   const a = wsm
     ? { text: workshop.localReply(wsm.id, text), clues: [], reminders: [] }
-    : localAnalysis(text, st, { eph: !!(ctx && ctx.eph), mood: ctx && ctx.mood });
+    : ctx.local || localAnalysis(text, st, localTurnOptions(ctx));
+  const calendar = !ctx.eph && !wsm && !ctx.mood?.crisis.hit && !ctx.doubt && !ctx.fact;
+  const deep = calendar && !a.push ? ctx.deep : null;
+  let reminders = a.reminders;
+  if (calendar && ctx.agendaReview?.length && reminders.length && llm.available()) {
+    if (send.stage) send.stage('agenda', '核对日程事项');
+    // 只有本地已有可核对的候选才询问模型，失败或没匹配上都按原话照常保存。
+    const source = ctx.agendaReview.filter(t => t.review).map(t => t.titleText).join('；');
+    const proposed = await detective.analyzeAgenda(source).catch(() => []);
+    const hints = modelAgendaHints(ctx.agendaReview, proposed);
+    reminders = reminders.map(r => hints.get(r.title) ? { ...r, cat: hints.get(r.title) } : r);
+  }
+  const saved = calendar ? commitAgenda(reminders, send, st, {
+    text, agendaText: ctx.agendaText, now: ctx.now,
+    follow: deep && !a.pending?.quiet ? null : a.pending
+  }) : null;
+  ctx.agenda = saved;
+  const keepExact = !!(a.push || ctx.chain?.note || saved?.line || a.pending || ctx.agendaIntent);
   // 工具是先动手、再开口：查到的先说，模板话垫在后面
   if (ctx && ctx.toolResults && ctx.toolResults.length) {
     const spoken = agent.speak(ctx.toolResults);
@@ -1194,7 +1529,7 @@ async function localTurn(text, send, st, ctx) {
   }
   if (ctx && ctx.file) {
     // 本地引擎也得把文件内容接住，不能只会说"记下了"
-    const raw = store.getFileText(ctx.file.id) || '';
+    const raw = textOfFile(ctx.file);
     if (wsm || attach.isImage(ctx.file)) {
       // 工坊：先把"这是什么文件"说清楚；图片看不了就直说，别装
       a.text = attach.localLine(ctx.file, raw) + (a.text ? '\n\n' + a.text : '');
@@ -1202,75 +1537,38 @@ async function localTurn(text, send, st, ctx) {
       a.text = agent.speakFile(ctx.file, raw);
     }
   }
-  /*
-   * 进一步询问：「几点？」不再单独问一句，并进那三问里一起问。
-   * 正文尾巴上原本挂着的那句要摘掉，否则同一件事会问两遍。
-   */
-  /*
-   * 这一轮已经递了具体东西上去（"心情不好"→上海几家甜的），就别再挂三问：
-   * 推送刚把话落到实处，转头问"最耗人的是哪一段"，像换了一个人在说话。
-   */
-  const deep = (!wsm && !(ctx && ctx.eph) && !(ctx && ctx.push)) ? (ctx && ctx.deep) : null;
+  // 只折叠普通问钟点；静默占位仍与已提交的日程一起留下补答入口。
   if (deep) {
-    const q = String((a.pending && a.pending.question) || '');
+    const q = String(a.pending?.question || '');
     if (q && String(a.text || '').trimEnd().endsWith(q)) {
       a.text = String(a.text).trimEnd().slice(0, -q.length).trimEnd();
     }
-    a.pending = null;
-    /*
-     * 光秃秃三问太生硬：前面什么都没说时垫一句。
-     * 这句高兴（"好爽"）就先接一句，别把人家的话当没听见——本地引擎
-     * 原本会把"几点"放在最后，情绪那句被它挡掉了；这里补回来。
-     */
-    if (a.text) {
-      /*
-       * "记下了。再给我两句，我好知道你是哪种人。"——三问本身就是在问他多说两句，
-       * 两句话叠在一起，像还没想清楚要问什么。留一句"记下了"，把尾巴摘掉。
-       */
-      a.text = String(a.text).replace(/\s*再给我两句[^。\n]*。?\s*$/, '').trimEnd();
-    }
-    // 先换人话说，再挂三问：顺序反了，改写会把三问拧成一句，卡片和正文就对不上了
-    {
-      /*
-       * 主动服务那一段不改写：店名、人均、"三步"都是事实，
-       * 交给模型换说法只会换出一个听起来像真的、实际不存在的店。
-       */
-      const said = a.push ? a.text : await wording.say(a.text, st, { about: text });
-      if (said !== a.text) { a.text = said; voiced = true; }
-    }
-    if (a.text) a.text += deep.block;
-    else {
-      const lead = (ctx && ctx.mood && ctx.mood.positive) ? String(mood.positiveLine(ctx.mood) || '') : '';
-      a.text = lead ? lead + deep.block : '想多知道一点：' + deep.bare;
-    }
-    a.deepAsk = deep.session;   // 不能叫 deep：那个字段是推理台的分层，会被覆盖
-  } else {
-    /*
-     * 本地内核定下的那句话（"记下了：…""…几点？"）：日期日程一个字不动，
-     * 只让模型换个人话说。模型不在线、或者改写里冒出事实中没有的日期钟点，
-     * wording 自己会退回原句——这里不用先问引擎是谁。
-     */
-    const said = a.push ? a.text : await wording.say(a.text, st, { about: text });
+    if (!a.pending?.quiet) a.pending = null;
+  }
+  if (!keepExact && a.text) {
+    if (send.stage && llm.available()) send.stage('voice', '把话顺一下');
+    const said = await wording.say(a.text, st, { about: text, tone: catToneOf(a.reminders, st, ctx && ctx.mood) });
     if (said !== a.text) { a.text = said; voiced = true; }
   }
-  const chunks = String(a.text).match(/[\s\S]{1,7}/g) || [];
-  for (const c of chunks) {
-    send('delta', { text: c });
-    await sleep(11);
+  if (saved?.line) a.text = [a.text, saved.line].filter(Boolean).join('\n\n');
+  if (deep) {
+    const lead = (ctx.mood && ctx.mood.positive) ? String(mood.positiveLine(ctx.mood) || '') : '';
+    a.text = a.text || lead;
+    a.text = a.text ? a.text + deep.block : '想多知道一点：' + deep.bare;
   }
-  const asst = store.addMessage({ role: 'sherlot', content: a.text, engine: voiced ? 'llm' : 'local' });
-  send('message', { message: asst });
-  markSafety(asst, ctx && ctx.mood, send);
-  // 旁路：本地引擎也把话说完就停，不往回写任何东西
-  // 工坊：只把话写进本模块，不画像、不登日程
-  if (ctx && (ctx.eph || wsm)) return { asst, analysis: null };
-  // 只说了"哪天"没说"几点"：把这条挂起来，下一句补上时间就落库
-  // 先落库、再挂起：这一轮如果同时记下了一条（比如"还没定"的整天占位），
-  // applyAnalysis 会顺手清掉旧的挂起，别把刚建好的静默等待又清没了。
-  await applyAnalysis(a, send, st, { text, engine: 'local', agendaText: ctx && ctx.agendaText, mood: ctx && ctx.mood, conflict: ctx && ctx.conflict });
-  // 问过的这几格挂起来，等他下一句补——和"补时间"的 pending 只留一个
-  if (a.deepAsk) store.setDeep(a.deepAsk);
-  else if (a.pending) store.setPending(a.pending);
+  if (!a.text) a.text = '我听见了；这轮没有登记新的日程。';
+  const asst = await speakLocal(a.text, send, st, voiced ? 'llm' : 'local');
+  markSafety(asst, ctx.mood, send);
+  if (ctx.eph || wsm) return { asst, analysis: null };
+  if (saved?.ok) prepareAgenda(saved, st, send);
+  await applyAnalysis(a, send, st, {
+    text, engine: 'local', mood: ctx.mood, conflict: ctx.conflict,
+    vent: ctx.vent, fact: ctx.fact, push: a.push, noProbe: !!(a.pending || deep || ctx.agendaIntent || ctx.chain?.note)
+  });
+  if (!saved || saved.ok) {
+    if (deep) store.setDeep(deep.session);
+    if (a.pending && !a.pending.quiet && !saved?.entries.length) store.setPending(a.pending);
+  }
   return { asst, analysis: a };
 }
 
@@ -1288,13 +1586,13 @@ async function probeTurn(hit, send, st, text) {
   }
 
   if (!res.payload) {
-    const asst = store.addMessage({ role: 'sherlot', content: res.reply, engine: 'local' });
+    const asst = store.addMessage({ role: 'sherlot', content: res.reply, engine: 'local', thinkMs: send.think ? send.think() : null });
     send('message', { message: asst });
     return { asst, payload: null };
   }
 
   // 交付物作为消息的一部分存下来，刷新后还在
-  const asst = store.addMessage({ role: 'sherlot', content: res.reply, payload: res.payload, engine: 'local' });
+  const asst = store.addMessage({ role: 'sherlot', content: res.reply, payload: res.payload, engine: 'local', thinkMs: send.think ? send.think() : null });
   send('message', { message: asst });
 
   const clueIds = [];
@@ -1377,6 +1675,46 @@ function prevUserText(st) {
     if (seen === 2) return String(m.content);
   }
   return '';
+}
+
+function isAgendaAct(act) {
+  return act?.op === 'delete' || act?.op === 'move';
+}
+
+function applyAgendaActs(acts, send, st, opt = {}) {
+  const list = (acts || []).filter(isAgendaAct);
+  if (!list.length) return { ok: true, entries: [] };
+  const now = opt.now || new Date();
+  const available = new Map((st.reminders || []).map(r => [r.id, r]));
+  for (const act of list) {
+    const before = available.get(act.id);
+    if (!before) return { ok: false, entries: [], line: '这条日程已经不在日历里了，没有改动。' };
+    if (act.op === 'delete') available.delete(act.id);
+    else if (act.patch?.dueAt && act.concrete) {
+      const item = { ...before, ...act.patch, vague: false };
+      const checked = agenda.judge('', item, [], now, { resolved: true });
+      if (!checked.ok) return { ok: false, entries: [], line: checked.reason === 'past-due'
+        ? '那个时间已经过了，原日程没有改动。请给一个新的时间。'
+        : '没核对出可用的改期时间，原日程没有改动。' };
+    }
+  }
+  if (send.stage) send.stage('save', '正在保存日程');
+  const events = [];
+  const tx = store.commitReminders(() => {
+    const ids = new Set();
+    for (const act of list) {
+      const item = applyAct(act, (...event) => events.push(event), st);
+      if (!item) throw new Error('日程不存在');
+      if (act.op === 'move') ids.add(item.id);
+    }
+    if (opt.consumePending) store.clearPending();
+    if (opt.follow) store.setPending(opt.follow);
+    store.syncPending();
+    return (st.reminders || []).filter(r => ids.has(r.id)).map(item => ({ item }));
+  });
+  if (!tx.ok) return { ok: false, entries: [], line: AGENDA_SAVE_FAILED };
+  for (const [ev, data] of events) send(ev, ev === 'reminder_update' ? { ...data, registered: true } : data);
+  return { ok: true, entries: tx.value };
 }
 
 function applyAct(act, send, st) {
@@ -1478,10 +1816,12 @@ function applyAct(act, send, st) {
 
 /** 一句话直接说完、存好（补时间、取消这类不需要模型的短回话） */
 async function speakLocal(text, send, st, engine) {
-  const chunks = String(text).match(/[\s\S]{1,7}/g) || [];
-  for (const c of chunks) { send('delta', { text: c }); await sleep(11); }
-  const asst = store.addMessage({ role: 'sherlot', content: text, engine: engine || 'local' });
+  // 打字感留着，但别为了打字的节拍让人多等：每段多带几个字、间隔缩一半
+  const chunks = String(text).match(/[\s\S]{1,10}/g) || [];
+  for (const c of chunks) { send('delta', { text: c }); await sleep(6); }
+  const asst = store.addMessage({ role: 'sherlot', content: text, engine: engine || 'local', thinkMs: send.think ? send.think() : null });
   send('message', { message: asst });
+  if (send.stage) send.stage('save', '记进档案');
   return asst;
 }
 
@@ -1493,35 +1833,48 @@ async function speakLocal(text, send, st, engine) {
  * 去爬山」念多了就是机器。所以事实不改、说法交出去——模型不在线、或者改写碰了
  * 日期和时间（lib/wording 会逐项比对），就照原句念。
  */
+async function pushFor(st, opt) {
+  const hints = await proactive.hintsFor(st, opt);
+  return proactive.build(st, hints ? Object.assign({}, opt, { hints }) : opt);
+}
+
+async function planDeep(text, st, opt) {
+  const first = deepen.plan(text, st, opt);
+  if (!first || first.session.gen || !llm.available()) return first;
+  const c = await deepen.chooseTopic(text);
+  if (!c || (!c.none && c.id === first.topic)) return first;
+  return deepen.plan(text, st, Object.assign({}, opt, { pick: c }));
+}
+
 async function speakLine(line, send, st, opt) {
   const src = String(line || '');
   if (!src) return null;
   let said = src;
   try {
+    if (send.stage) send.stage('voice', '把话顺一下');
     said = await wording.say(src, st, opt || {});
     if (process.env.SHERLOT_VOICE_DEBUG) console.warn('[speakLine] ' + (said === src ? '原样' : '改写') + '｜' + src.slice(0, 16));
   } catch (e) {
     said = src;
     if (process.env.SHERLOT_VOICE_DEBUG) console.warn('[speakLine] 出错：' + e.message);
   }
-  return speakLocal(said, send, st, said === src ? 'local' : 'llm');
+  const tail = String((opt && opt.tail) || '');
+  return speakLocal(said + tail, send, st, said === src ? 'local' : 'llm');
 }
 
 
 /** 回答"提前多久"：一句话的事，不用麻烦模型 */
 async function leadTurn(rem, mins, send, st) {
-  const upd = store.updateReminder(rem.id, { leadMinutes: mins, leadAsked: true });
+  const tx = store.commitReminders(() => store.updateReminder(rem.id, { leadMinutes: mins, leadAsked: true }));
+  if (!tx.ok) return { asst: await speakLocal(AGENDA_SAVE_FAILED, send, st) };
+  const upd = tx.value;
+  send('reminder_update', { reminder: upd });
   const at = agenda.notifyAt(upd);
   const text = mins === 0
     ? '行，那就准时——' + clockOf(upd.dueAt) + ' 我到点直接提你，提前不打扰。'
     : '行，' + agenda.leadText(mins) + '——' + clockOf(at) + ' 我先提你一次，'
     + clockOf(upd.dueAt) + ' 那件事到点。想改随时说一声。';
-  const chunks = String(text).match(/[\s\S]{1,7}/g) || [];
-  for (const c of chunks) { send('delta', { text: c }); await sleep(11); }
-  const asst = store.addMessage({ role: 'sherlot', content: text, engine: 'local' });
-  send('message', { message: asst });
-  send('reminder_update', { reminder: upd });
-  return { asst };
+  return { asst: await speakLocal(text, send, st) };
 }
 
 async function handleChat(req, res) {
@@ -1567,6 +1920,25 @@ async function chatTurn(req, res, body) {
     docs: []
   };
 
+  /*
+   * 计时与"正在想什么"。
+   *
+   * 他按下发送之后，真正看得见的东西要等好几秒：先判要不要动手、可能还要联网、
+   * 然后模型才吐出第一个字。中间这段空白原来只有一只闪的光标，看着像卡死了。
+   * 这里把"这一步在干什么"报给前端，前端在气泡下面显示「已思考 2.4 秒 · 正在联网查」。
+   *
+   * 只做展示：stage 出错吞掉，不因为一句提示把这一轮弄失败。
+   * 时长不进任何判断，只跟着消息存一份（thinkMs），刷新回来还看得见。
+   */
+  const send = sse(res);
+  const t0 = Date.now();
+  const stage = (key, text) => {
+    try { send('stage', { key, text, ms: Date.now() - t0 }); } catch (_) { }
+  };
+  // 下游（本地回复 / 改写 / 工具）拿同一块表：同一轮里别各算各的时间
+  send.stage = stage;
+  send.think = () => Date.now() - t0;
+
   const st = store.get();
   // 局内旁路：这一轮只聊天、只动手，不拆词、不画像、不落库
   const eph = store.isEphemeral();
@@ -1609,10 +1981,36 @@ async function chatTurn(req, res, body) {
   // 每轮这句原话：主动服务要按"他这一句要什么"去档案里找能接上的东西
   ctx.text = text;
   /*
+   * 这一轮的话钉在哪个 id 上。
+   * 收工后才补的拆词要靠它：那会儿他可能已经接着说下一句了，
+   * "最后一条用户消息"已经不是这条，线索和推理就会挂到别人的气泡上。
+   */
+  ctx.userId = userMsg.id;
+  /*
    * 主动服务在这里就算一次：提示词、本地回复、右栏那张卡用的必须是同一件东西。
    * 三处各算一遍的话，模型说的和卡片上写的有时候会对不上。
+   *
+   * 先起头、不在这儿等：它底下可能有一次模型调用（"认不出这句要什么，让它从清单里挑"），
+   * 和下面的追问选题、联网判定是彼此独立的三件事。串着等就是三次往返叠在一起，
+   * 全压在第一字之前。三件事一起发出去，只等最慢的那一个。
    */
-  ctx.push = (eph || wsm || mm.crisis.hit) ? null : proactive.build(st, { text, mood: mm, now: new Date() });
+  const pushP = (eph || wsm || mm.crisis.hit) ? null : pushFor(st, { text, mood: mm, now: new Date() });
+  /*
+   * 推送链：递完第一件不算完——档案里还有别的能接上的，就接着追问下一件。
+   * 他答"要"就把下一件递上去、再问第三件；答"够了"就当场收；
+   * 档案里再没有能接上的事实，链自己停（不硬凑、不编）。
+   * 算一次，三处（提示词 / 本地回复 / 右栏卡片）用同一份结果。
+   */
+  ctx.push = pushP ? await pushP : null;
+  ctx.chain = (eph || wsm || mm.crisis.hit)
+    ? null
+    : offer.turn(st, { text, mood: mm, now: new Date(), push: ctx.push });
+  if (ctx.chain) {
+    // 他答"要"时，这一轮要递的就是链上的下一件——和 proactive 递的是同一种东西
+    if (ctx.chain.hit) ctx.push = ctx.chain.hit;
+    if (ctx.push && ctx.chain.ask) ctx.push.ask = ctx.chain.ask;
+    if (ctx.chain.changed) store.save();
+  }
 
   /*
    * 时间是模糊的（"两天后""明天""今天下午"）：这一轮先问一句"几点"。
@@ -1621,6 +2019,21 @@ async function chatTurn(req, res, body) {
    */
   // 他是在要一份东西（报告/方案/表格）：这一轮先办这件事，别拿问题岔开
   const docAsk = (!eph && !wsm) ? planner.docRequest(text, st, new Date(userMsg.at)) : null;
+  /*
+   * 改口：他刚说的和档案里记的对不上（同维度、同话题、取值互斥）。
+   *
+   * 这件事必须由本地内核当场定下来，理由和"几点"那件事一样：
+   * 模型不知道档案里原来是怎么记的，更不会主动承认"我之前记错了"；
+   * 让它自由发挥，只会顺着新话往下说，档案里那两条互相打架的旧账还在。
+   *
+   * 定下来之后三件事一起做：说一句"这跟你之前不一样"（追加在正文后）、
+   * 把新取值写进档案、把旧的那条标成被改口（不删，留着当证据）。
+   *
+   * 挪到选题之前：要不要问、问什么，得先知道这一轮是不是在改口（改口时不叠三问）。
+   * 这段是纯本地的，几毫秒，不增加等待。
+   */
+  const profConflict = (!eph && !wsm) ? cf.detect(text, st, new Date(userMsg.at)) : null;
+  ctx.conflict = profConflict;
   /*
    * 他这句是在质疑、在否认自己说过（"我没说自己能吃辣啊"）：
    * 哪怕句子里带着"明天"，那也不是在交代日程，别拿"几点"去追他。
@@ -1644,30 +2057,54 @@ async function chatTurn(req, res, body) {
     ? fact.check(text, { lastAsst: lastAsstText(st) })
     : null;
   ctx.fact = factFirst;
+  // 上文只参与日程解释，聊天记录、画像和联网仍用用户原话。
+  ctx.agendaText = (eph || wsm) ? text : agendaContext(text, st);
+  ctx.now = new Date(userMsg.at);
   const askClock = (!eph && !wsm && !mm.crisis.hit && !docAsk && !doubtFirst && !ventFirst && !factFirst)
-    ? offline.clockAsk(text, new Date(userMsg.at))
+    ? offline.clockAsk(agendaSource(text, ctx.agendaText), ctx.now)
     : null;
-  const engine = askClock ? 'local' : (llm.available() ? 'llm' : 'local');
+  ctx.doubt = doubtFirst;
+  ctx.agendaIntent = !eph && !wsm && !mm.crisis.hit && !doubtFirst && !factFirst
+    && agenda.wantsReminder(ctx.agendaText);
+  if (ctx.agendaIntent && !askClock && !docAsk && llm.available()) {
+    const tasks = offline.timedTasks(agendaSource(text, ctx.agendaText), ctx.now);
+    if (tasks.some(t => t.review)) ctx.agendaReview = tasks;
+  }
+  // 登记、补答和确认都走同一条事务链，普通模型正文不能先报登记结果。
+  const engine = (ctx.agendaIntent || ctx.push || ctx.chain?.note || !llm.available()) ? 'local' : 'llm';
   ctx.eph = eph;
   ctx.ws = wsm ? wsm.id : null;
 
   /*
-   * 改口：他刚说的和档案里记的对不上（同维度、同话题、取值互斥）。
+   * 追问选题也先起头。
    *
-   * 这件事必须由本地内核当场定下来，理由和"几点"那件事一样：
-   * 模型不知道档案里原来是怎么记的，更不会主动承认"我之前记错了"；
-   * 让它自由发挥，只会顺着新话往下说，档案里那两条互相打架的旧账还在。
+   * 它和上面那次主动服务是彼此独立的两次模型调用（都只是"挑一格/挑一件"），
+   * 以前是一先一后地等：先等主动服务，再等选题，两次往返直接叠在首字前面。
+   * 现在两边同时发出去，下面再一起收——最坏也就等于其中较慢的那一次。
    *
-   * 定下来之后三件事一起做：说一句"这跟你之前不一样"（追加在正文后）、
-   * 把新取值写进档案、把旧的那条标成被改口（不删，留着当证据）。
+   * 条件不变：要交付物、在改口、这一轮先问几点的时候都不选题（那几口气里不该叠三问）。
    */
-  const profConflict = (!eph && !wsm) ? cf.detect(text, st, new Date(userMsg.at)) : null;
-  ctx.conflict = profConflict;
+  const clockFirst = !!askClock
+    || (agenda.wantsReminder(text) && !offline.remindersOf(text, new Date(userMsg.at)).length);
+  const deepP = (!eph && !wsm && !(docAsk || profConflict || clockFirst))
+    ? planDeep(text, st, { now: new Date(userMsg.at), mood: mm, probe: (reason.reason(text, st) || {}).probe })
+      .catch(e => { console.warn('[deep] 挑选问题失败：', e.message); return null; })
+    : null;
 
-  // 上一轮刚问过"几点/做什么"，这一轮就允许把两句连起来判日程
-  ctx.agendaText = agendaContext(text, st);
+  /*
+   * 追问卡也先起头：规则认不出"这句到底是不是答案"时，让模型读一遍意思。
+   *
+   * 原来这一步只有 matchProbeAnswer 的词表：它认得出"上海"，认不出
+   * "我主要练力量，一周三次"——整句在回答却被打成新话头，卡片就一直挂着，
+   * 后面每句话都得先过它一遍。现在规则优先（几毫秒），认不出才问模型，
+   * 限时 1.8 秒；赶不上就当"换了话头"照常接话，不把首字押在这上面。
+   */
+  const probeJudgeP = (eph || wsm || (ctx.mood && ctx.mood.crisis.hit)
+    || !(st.probes || []).some(x => x && x.status === 'open'))
+    ? null
+    : probeJudge.judge(text, st.probes, { now: new Date(userMsg.at), timeout: 1800 })
+      .catch(() => null);
 
-  const send = sse(res);
   send('start', { engine, messageId: userMsg.id, at: userMsg.at, eph, ws: ctx.ws });
 
   if (mm.hit) {
@@ -1699,19 +2136,11 @@ async function chatTurn(req, res, body) {
    *
    * 要不要问、问哪几格、他这句里已经说过的还问不问，全在 lib/deepen 里定：
    * 一个话题三天内只问一次，上一问之后至少隔两句，情绪重的时候一句都不问。
+   *
+   * 上面已经起头了，这里只是收：走本地规则的早就好了，真去问过模型的那条也
+   * 已经跟主动服务并行跑完，不用再串着等第二轮。
    */
-  let deepPlan = null;
-  if (!eph && !wsm) {
-    try {
-      const pre = reason.reason(text, st) || {};
-      // 改口的时候不问别的：这一口气里已经问过"是这阵子变了，还是我记岔了"，
-      // 再叠三问就成了审问，而且他刚改完口，先得把这条账落稳
-      deepPlan = (docAsk || profConflict) ? null : deepen.plan(text, st, { now: new Date(userMsg.at), mood: mm, probe: pre.probe });
-    } catch (e) {
-      console.warn('[deep] 挑选问题失败：', e.message);
-      deepPlan = null;
-    }
-  }
+  const deepPlan = deepP ? await deepP : null;
   // 两条回复路径（本地/大模型）都从这儿取，问的话一模一样
   ctx.deep = deepPlan;
   // 这一问落在哪段对话里：下一句换了户口，就按"没答"封掉
@@ -1728,11 +2157,9 @@ async function chatTurn(req, res, body) {
    */
   if (!eph && !wsm) store.syncPending();
   const pend = (eph || wsm) ? null : st.pending;
-  // 这一问已经被"进一步询问"吸收（"几点"并进那三问里）——不再单独追一遍
   if (doubtFirst || ventFirst || factFirst) {
     // 他是在质疑、在出气、在挑我说错的话，不是回答上一问：挂起先留着，让下面各层自己作废
-  } else if (pend && deepPlan && deepPlan.fold) store.clearPending();
-  else if (pend) {
+  } else if (pend) {
     const stale = pend.askedAt && Date.now() - new Date(pend.askedAt).getTime() > 6 * 3600 * 1000;
     if (stale) store.clearPending();
     else {
@@ -1751,41 +2178,46 @@ async function chatTurn(req, res, body) {
         }
       } else if (done) {
         if (done.reask) {
-          // 事记下了，几点还不知道：接着问，别替他定一个时间
           store.setPending(done.reask);
-          ctx.asst = await speakLine(done.line, send, st, { about: text });
+          ctx.asst = await speakLocal(done.line, send, st);
+        } else if (done.reminder) {
+          const saved = commitAgenda([done.reminder], send, st, {
+            text, now: ctx.now, agendaText: [pend.care ? pend.title : pend.src, text].filter(Boolean).join('，'),
+            resolved: true, consumePending: true, settle: !!done.reminder.settlePlaceholder, follow: done.follow
+          });
+          const line = [saved.ok ? done.rollover : '', saved.line].filter(Boolean).join('\n\n');
+          /*
+           * 他刚补完钟点：这一问本来只是要个时间，但事已经落稳了，
+           * 顺手把这件事值得追问的那一句接上——别让他答完一个"三点"就断了。
+           * 改口（care）时不叠：那一轮先把人接住。
+           */
+          let deepAfter = null;
+          if (saved.ok && !pend.care && pend.src) {
+            try {
+              deepAfter = await planDeep(pend.src, st, { now: new Date(userMsg.at), mood: mm, timed: true });
+            } catch (e) {
+              console.warn('[deep] 挑选问题失败：', e.message);
+              deepAfter = null;
+            }
+            if (deepAfter && conv) deepAfter.session.conv = conv;
+          }
+          ctx.asst = deepAfter
+            ? await speakLine(line, send, st, {
+                about: text,
+                tone: catToneOf([done.reminder], st, mm),
+                tail: deepAfter.block
+              })
+            : await speakLocal(line, send, st);
+          if (deepAfter) store.setDeep(deepAfter.session);
+          if (saved.ok) prepareAgenda(saved, st, send);
+        } else if (done.act && isAgendaAct(done.act)) {
+          const updated = applyAgendaActs([done.act], send, st, { consumePending: true, now: ctx.now });
+          ctx.asst = await speakLocal(updated.ok ? done.line : updated.line, send, st);
+          if (updated.ok) prepareAgenda(updated, st, send);
         } else {
           store.clearPending();
-          ctx.asst = await speakLine(done.line, send, st, { about: text });
-          // 点名"改哪一条"之后落到库里：删/改/划掉线索
           if (done.act) applyAct(done.act, send, st);
-          if (done.reminder) {
-            /*
-             * 判"这算不算一件事"要把原话和这句答复接起来看：
-             * 「提醒我充饭卡」本身没有时间，单看它过不了"说得出时间吗"那一关；
-             * 时间在"下周一之前"这句里。两句合起来才是一条完整的托付。
-             */
-            await applyAnalysis(
-              { text: done.line, keywords: [], branches: [], cross: [], deep: [], clues: [], reminders: [done.reminder] },
-              send, st, {
-                text, engine: 'local',
-                /*
-                 * 判"这算不算一件事"要把原话和这句答复接起来看。
-                 * 但"问他要不要被问"的那一条（「你不问问我哪天体测吗」）整句都是情绪，
-                 * 拿去判只会得到 not-agenda——那件事是「体测」，不是那句抱怨。
-                 */
-                agendaText: [pend.care ? pend.title : pend.src, text].filter(Boolean).join('，'),
-                mood: mm,
-                settle: !!(done.reminder && done.reminder.settlePlaceholder)
-              }
-            );
-          }
-          /*
-           * 他说"还没定"的那条已经挂到日历上了，但还留着一个静默的"等他补时间"：
-           * 下一句"下周三下午三点"就能直接落成带提醒的那条，不用把事再说一遍。
-           * 这个 pending 不带问句——已经问过一次，不能再追着问。
-           */
-          if (done.follow) store.setPending(done.follow);
+          ctx.asst = await speakLocal(done.line, send, st);
         }
         send('done', { state: store.publicState() });
         return res.end();
@@ -1813,12 +2245,16 @@ async function chatTurn(req, res, body) {
   if (doubtFirst) {
     const db = doubt.plan(text, st, new Date(userMsg.at), { lastAsst: lastAsstText(st), prevUser: prevUserText(st), mood: mm });
     if (db) {
-      for (const act of (db.acts || [])) applyAct(act, send, st);
-      // 他质疑的是我刚才那一问：这一问作废，别追着要答案
-      if (db.kind === 'none') store.clearPending();
-      store.syncPending();
-      if (db.pending) store.setPending(db.pending);
-      ctx.asst = await speakLine(db.line, send, st, { about: text });
+      const updated = applyAgendaActs(db.acts, send, st, { now: ctx.now, follow: db.pending, consumePending: db.kind === 'none' });
+      if (updated.ok) {
+        for (const act of (db.acts || []).filter(a => !isAgendaAct(a))) applyAct(act, send, st);
+        if (!(db.acts || []).some(isAgendaAct)) {
+          if (db.kind === 'none') store.clearPending();
+          if (db.pending) store.setPending(db.pending);
+        }
+      }
+      ctx.asst = await speakLocal(updated.ok ? db.line : updated.line, send, st);
+      if (updated.ok) prepareAgenda(updated, st, send);
       send('done', { state: store.publicState() });
       return res.end();
     }
@@ -1868,19 +2304,19 @@ async function chatTurn(req, res, body) {
      */
     const fixActs = fix ? (fix.acts || []).length : 0;
     if (fix && !(profConflict && !fixActs)) {
-      const touched = [];
-      for (const act of (fix.acts || [])) {
-        const r0 = applyAct(act, send, st);
-        // 改时间、或把"待定"那条定了点：交付物跟着换，别留着旧的/空着
-        if (r0 && r0.id) touched.push(r0);
+      const updated = applyAgendaActs(fix.acts, send, st, { now: ctx.now, follow: fix.pending });
+      if (!updated.ok) {
+        ctx.asst = await speakLocal(updated.line, send, st);
+        send('done', { state: store.publicState() });
+        return res.end();
       }
-      // 纠正落地之后，指着旧说法的那一问就作废；新的那一问在下面重新挂
-      store.syncPending();
-      if (fix.pending) store.setPending(fix.pending);
-      for (const id of new Set(touched.map(r0 => r0.id))) {
-        // 从库里重新取：删掉的那条不补；同一句改了两遍也只补一次
-        const now0 = (store.get().reminders || []).find(x => x.id === id);
-        if (now0) await payload.ensure(now0, st, send);
+      for (const act of (fix.acts || [])) {
+        if (isAgendaAct(act)) continue;
+        applyAct(act, send, st);
+      }
+      if (!(fix.acts || []).some(isAgendaAct)) {
+        store.syncPending();
+        if (fix.pending) store.setPending(fix.pending);
       }
       const fixLine = (profConflict && fixActs) ? profConflict.line + '\n\n' + fix.line : fix.line;
       // 这一句里既有改动日程、又有改口：日程已经改完，画像那条也得落库，
@@ -1891,7 +2327,8 @@ async function chatTurn(req, res, body) {
         userMsg.clues = Array.from(new Set([...(userMsg.clues || []), merged.clue.id]));
         store.save();
       }
-      ctx.asst = await speakLine(fixLine, send, st, { about: text });
+      ctx.asst = await speakLocal(fixLine, send, st);
+      prepareAgenda(updated, st, send);
       send('done', { state: store.publicState() });
       return res.end();
     }
@@ -1906,21 +2343,12 @@ async function chatTurn(req, res, body) {
      * 这不是新日程，是把那一格定下来。
      * 挂起只记得住紧挨着的下一句——中间插一件事就断了，所以这一层不能靠挂起。
      */
-    const sv = correct.settlePlan(text, st, new Date(userMsg.at));
+    const sv = correct.settlePlan(text, st, new Date(userMsg.at), { lastAsst: lastAsstText(st) });
     if (sv) {
-      const touched = [];
-      for (const act of (sv.acts || [])) {
-        const r0 = applyAct(act, send, st);
-        if (r0 && r0.id) touched.push(r0);
-      }
-      store.syncPending();
-      if (sv.pending) store.setPending(sv.pending);
-      // 占位补上钟点之后，交付物要跟着这条真实的时间走
-      for (const id of new Set(touched.map(r0 => r0.id))) {
-        const now0 = (store.get().reminders || []).find(x => x.id === id);
-        if (now0) await payload.ensure(now0, st, send);
-      }
-      ctx.asst = await speakLine(sv.line, send, st, { about: text });
+      const updated = applyAgendaActs(sv.acts, send, st, { now: ctx.now, follow: sv.pending });
+      if (updated.ok && !(sv.acts || []).some(isAgendaAct) && sv.pending) store.setPending(sv.pending);
+      ctx.asst = await speakLocal(updated.ok ? sv.line : updated.line, send, st);
+      if (updated.ok) prepareAgenda(updated, st, send);
       send('done', { state: store.publicState() });
       return res.end();
     }
@@ -1943,8 +2371,55 @@ async function chatTurn(req, res, body) {
     return res.end();
   }
 
+  /*
+   * 近失兜底：本地闸门没认成日程，但这句"有时间、有钟点、有标题"——很可能是词表
+   * 没收进去的一件真事。交给模型判一句"是不是事"：是就按本地时间记下来；判不了
+   * （模型说不是 / 超时 / 没 Key）就退一步问"这件事要记进日历吗？"。
+   * 时间始终由本地 parseWhen 算，模型只回答"是不是 + 标题"，不碰钟点。
+   * 放在纠正/追问/问答之后：那些"改到/取消/在问"的句子已经各回各家了，
+   * 走到这里的只剩真像新日程的话，不会把一句改期误当成新日程再问一遍。
+   */
+  if (!ctx.agendaIntent && !eph && !wsm && !mm.crisis.hit) {
+    const nm = offline.nearMiss(ctx.agendaText, ctx.now);
+    if (nm) {
+      let decided = null;
+      if (llm.available()) {
+        try { decided = await detective.isSchedule(ctx.agendaText); }
+        catch (e) { console.warn('[nearMiss] 模型判断失败：', e.message); }
+      }
+      const title = (decided && decided.schedule && decided.title) ? String(decided.title).slice(0, 20) : '';
+      if (title) {
+        const reminder = offline.mkReminder(title, nm.when.due);
+        const saved = commitAgenda([reminder], send, st, {
+          text, agendaText: ctx.agendaText, now: ctx.now, resolved: true
+        });
+        ctx.asst = await speakLine(saved.ok ? saved.line : '这条没记上，请再说一遍。', send, st, {
+          about: text, tone: catToneOf([reminder], st, mm)
+        });
+        if (saved.ok) prepareAgenda(saved, st, send);
+      } else {
+        const line = '这件事要记进日历吗？（' + offline.fmtDue(nm.when.due, ctx.now) + ' · ' + nm.title + '）';
+        store.setPending({
+          need: 'confirm', title: nm.title, dueAt: nm.when.due.toISOString(),
+          src: '', question: '这件事要记进日历吗？'
+        });
+        ctx.asst = await speakLocal(line, send, st);
+      }
+      send('done', { state: store.publicState() });
+      return res.end();
+    }
+  }
+
   let emitted = false;
+  // 这一轮结束后还要接着做的活（拆词、落线索）。收工之后才跑，不占这一轮的时间
+  let after = null;
   const sendTracked = (ev, data) => { if (ev === 'delta') emitted = true; send(ev, data); };
+  /*
+   * 包一层只为了记"有没有出过字"，别把计时和阶段弄丢：
+   * 下游（localTurn/speakLocal/llmTurn）拿到的是这个壳，它们要用 send.think / send.stage。
+   */
+  sendTracked.think = send.think;
+  sendTracked.stage = send.stage;
 
   try {
     // 该动手就先动手：搜、读、看机器——结果会以轨迹条的形式先亮出来
@@ -1956,6 +2431,7 @@ async function chatTurn(req, res, body) {
        * 判据是"答案在不在外面"（价格、政策、分数线、天气…），不是他说没说"搜一下"。
        * 判成 no 的（情绪、记日程、写代码）连模型都不问，省一次往返。
        */
+      if (!(ctx.mood && ctx.mood.crisis.hit)) stage('plan', '正在判断要不要联网');
       plan = (ctx.mood && ctx.mood.crisis.hit) ? []
         : engine === 'llm' ? await agent.decide(text, st, ctx.mood)
           : agent.route(text, need.outside(text, { lastAsst: lastAsstText(st), mood: ctx.mood }));
@@ -1963,7 +2439,23 @@ async function chatTurn(req, res, body) {
       console.warn('[agent] 计划失败：', e.message);
     }
     if (plan.length) {
-      const tr = await agent.execute(plan, send);
+      /*
+       * 联网那一段的时间也要有个名字。
+       * 以前只说"去外面查一下"，查的是什么一个字没有——他一等十几秒，
+       * 只看见那句笼统的话，还以为我在慢慢读他这句话。
+       * 现在把计划里真正要搜的词摆出来：正在联网搜索 XX、XX。
+       */
+      const qs = plan
+        .filter(x => x && x.name === 'web_search')
+        .map(x => String((x.args && x.args.query) || '').trim())
+        .filter(Boolean)
+        .map(q => q.length > 24 ? q.slice(0, 24) + '…' : q);
+      stage('search', planLabel(plan, qs));
+      const tr = await agent.execute(plan, send, step => {
+        // 多步的时候（先搜再读网页），每一步都换个说法，别一直停在第一步
+        const q = String((step.args && step.args.query) || '').trim();
+        stage('search', planLabel([step], q ? [q.length > 24 ? q.slice(0, 24) + '…' : q] : []));
+      });
       ctx.toolResults = tr.results;
       ctx.toolModel = tr.model;
       ctx.docs = tr.results.map(r => r.doc).filter(Boolean);
@@ -1971,9 +2463,23 @@ async function chatTurn(req, res, body) {
 
     // 先看他这句是不是在回答上一次的追问（旁路/工坊时不认领，免得把话写进档案）
     // 危机时也不认领：这一刻不接"交付物"的话茬
-    const hit = (eph || wsm || (ctx.mood && ctx.mood.crisis.hit))
+    let hit = (eph || wsm || (ctx.mood && ctx.mood.crisis.hit))
       ? null
       : reason.matchProbeAnswer(text, st.probes || []);
+    /*
+     * 规则没认出来：再让模型读一遍「这句是在回答那一问，还是换了话头」。
+     * 判成回答就照常兑现交付物；判成换话头就记一次偏题——
+     * 连偏两次把卡收起来，别让它一直挂在那儿拦后面每一句话。
+     */
+    if (!hit && probeJudgeP) {
+      const v = await probeJudgeP;
+      if (v && v.probe) {
+        hit = { probe: v.probe, answer: v.answer, said: v.said };
+      } else if (v && v.miss) {
+        const skipped = store.missProbe(v.miss.id);
+        if (skipped && skipped.skipped) send('probe_skipped', { probeId: v.miss.id });
+      }
+    }
     if (hit) {
       send('notice', { text: '收到你的回答' });
       const r = await probeTurn(hit, sendTracked, st, text);
@@ -1981,23 +2487,32 @@ async function chatTurn(req, res, body) {
       ctx.payload = r && r.payload;
       ctx.probe = hit.probe;
     } else if (engine === 'llm') {
+      stage('think', '想怎么回你');
       const r = await llmTurn(text, sendTracked, st, ctx);
       ctx.asst = r.asst;
       ctx.analysis = r.analysis;
       ctx.probe = r.analysis && r.analysis.probe;
+      // 拆词没赶上这一轮：收工之后再补，别把下一次发言按住
+      after = r.after || null;
     } else {
+      stage('think', '想怎么回你');
       const r = await localTurn(text, sendTracked, st, ctx);
       ctx.asst = r.asst;
       ctx.analysis = r.analysis;
       ctx.probe = r.analysis && r.analysis.probe;
     }
     await maybeProduce(text, sendTracked, st, ctx);
-    emitServe(sendTracked, st, ctx);
+    /*
+     * 收尾那张"这轮我做了什么"的反馈条，有分析结果才说得具体。
+     * 拆词被推到收工之后的（after 非空），这一条也一起挪过去等——不然这一轮
+     * 手上只有 null，反馈条会凭空少一句，看着像退步了。
+     */
+    if (!after) emitServe(sendTracked, st, ctx);
   } catch (e) {
     console.error('[chat] 主流程失败：', e.message);
     if (!emitted) {
       try {
-        send('notice', { text: '模型没接上，先用本地引擎应你。' });
+        send('notice', { text: llmHint(e) || '模型没接上，先用本地引擎应你。' });
         const r = await localTurn(text, sendTracked, st, ctx);
         ctx.asst = r.asst;
         ctx.analysis = r.analysis;
@@ -2012,6 +2527,17 @@ async function chatTurn(req, res, body) {
 
   send('done', { state: store.publicState() });
   res.end();
+  /*
+   * 收工之后才跑的收尾（现在是拆词）。
+   * 在这一轮已经结束、连接已经关上之后才开始，所以它再慢也不影响
+   * "这句话说完就能说下一句"；结果从 /api/live 回去。
+   * 不 await、也不接错误往外抛：它是旁支，坏了只该丢一条推理，不该让谁等。
+   */
+  if (after) {
+    Promise.resolve()
+      .then(after)
+      .catch(e => console.warn('[after] 收尾失败：', e && e.message));
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -2049,11 +2575,20 @@ async function handle(req, res, u) {
       {
         const st0 = store.get();
         const v = serveView(st0);
-        return json(res, 200, Object.assign(store.publicState(), { serve: v.actions, push: v.push }));
+        // "当前模型看不看得见图"要跟着状态一起给他，设置页和附件条都靠这一句
+        const pub = publicStateWithVision();
+        return json(res, 200, Object.assign(pub, { serve: v.actions, push: v.push }));
       }
     }
 
     if (p === '/api/chat' && req.method === 'POST') return handleChat(req, res);
+
+    /*
+     * 后台回传：页面开着这条长连接，收工之后才产生的那些事件（拆词、落线索、
+     * 推理台）从这儿回来。它不参与任何一轮对话的时长——所以不会再把"下一句"
+     * 堵在输入框外面。
+     */
+    if (p === '/api/live' && req.method === 'GET') return liveSse(req, res);
 
     /*
      * 一键导出档案：赛前按一下，得到一个能带走的 zip。
@@ -2136,12 +2671,49 @@ async function handle(req, res, u) {
       fs.writeFileSync(abs, buf);
 
       const r = extract.extractBuffer(buf, name);
+      /*
+       * 图片：先在本机把字认出来（Windows 自带识别，不经过任何模型）。
+       *
+       * 这一步是"主对话也能看图"的关键——以前图片只有两条路，换视觉模型或配看图模型，
+       * 两样都没有就只能说"我读不到"。认出来的字直接当这张图的正文存下来，
+       * 后面不管换哪个模型，拿到的都是文字；模型自己能看图时仍然走原图，认得更准。
+       */
+      let ocrInfo = null;
+      /*
+       * 模型自己能看图时不做这一步：原图发过去读得更准，没必要先花两三秒认字。
+       * 只在"模型看不见"时才把图折成文字——这正是纯文本模型唯一能读图的路。
+       */
+      if (r.kind === 'image' && !vision.canSee(store.get().config)) {
+        try {
+          const oc = ocr.read(abs);
+          ocrInfo = {
+            ok: !!oc.ok, chars: oc.ok ? String(oc.text || '').length : 0,
+            lang: oc.lang || '', ms: oc.ms || 0, reason: oc.reason || ''
+          };
+          if (oc.ok) {
+            r.text = oc.text;
+            r.chars = String(oc.text || '').length;
+          }
+        } catch (e) {
+          ocrInfo = { ok: false, chars: 0, lang: '', ms: 0, reason: e.message };
+        }
+      }
       const file = store.addFile(Object.assign({}, r, {
         path: abs,
         text: r.text,
         preview: String(r.text || '').slice(0, 300)
       }));
-      return json(res, 200, { file: store.pubFile(file), state: store.publicState() });
+      /*
+       * 顺手把"当前模型看不看得见图"一起给他。
+       * 传的要是图，界面上可以当场提一句，别等发出去才发现它根本没看见。
+       */
+      return json(res, 200, {
+        file: store.pubFile(file),
+        state: publicStateWithVision(),
+        vision: vision.summary(store.get().config, ocrInfo && ocrInfo.ok
+          ? { ocr: true, chars: ocrInfo.chars } : null),
+        ocr: ocrInfo
+      });
     }
 
     /* ---- 语音：浏览器自带识别不灵时的后路，录音直接丢给转写服务 ---- */
@@ -2320,27 +2892,35 @@ async function handle(req, res, u) {
 
     if (p === '/api/reminders' && req.method === 'POST') {
       const body = await readBody(req);
-      const item = store.addReminder({
+      const dueAt = reminderDate(body.dueAt);
+      const untilAt = reminderDate(body.untilAt);
+      if (dueAt === undefined || untilAt === undefined || (untilAt && (!dueAt || untilAt < dueAt))) {
+        return json(res, 400, { error: '日程日期无效，或结束时间早于开始时间。' });
+      }
+      const tx = commitReminderRequest(res, () => store.addReminder({
         title: String(body.title || '待办').slice(0, 40),
         detail: String(body.detail || '').slice(0, 200),
-        dueAt: body.dueAt || null,
-        untilAt: body.untilAt || null,
+        dueAt, untilAt,
         leadMinutes: body.leadMinutes === undefined ? null : body.leadMinutes,
         leadAsked: body.leadMinutes !== undefined && body.leadMinutes !== null,
         repeat: body.repeat || 'none',
         source: 'manual',
         payloadStatus: 'generating'
-      });
-      // 手动添加也一样判重：同一件事同一个时间，不重复占一行
+      }));
+      if (!tx) return;
+      const item = tx.value;
       const dup = item.__dup;
-      // 这条要是把某条占位的窟窿补上了，挂在它上面的那一问也一起收掉
-      store.syncPending();
-      const res0 = { reminder: item };
-      if (dup) res0.duplicate = dup;
-      json(res, 200, res0);
-      if (dup === 'skip') return;
-      // 异步补交付物（改期后旧的那份也一并换掉）
-      payload.ensure(item, store.get(), null).catch(() => {});
+      json(res, 200, {
+        reminder: item, registered: true, ...(dup ? { duplicate: dup } : {}),
+        ...(item.__absorbed?.length ? { absorbed: [...item.__absorbed] } : {})
+      });
+      /*
+       * 落库后统一补交付物，补好了顺手往页面推一张新卡片。
+       * dup === 'skip' 那条也要补：本子上原来那条可能一直空着，跳过它就永远空着。
+       */
+      const st = store.get();
+      const send = ev => bgSend(ev, { state: store.publicState() });
+      await payload.ensure(item, st, send).catch(() => {});
       return;
     }
 
@@ -2379,8 +2959,191 @@ async function handle(req, res, u) {
 
     let m = p.match(/^\/api\/reminders\/([\w-]+)\/fired$/);
     if (m && req.method === 'POST') {
-      const r = store.updateReminder(m[1], { firedAt: store.nowISO() });
-      return r ? json(res, 200, { reminder: r }) : json(res, 404, { error: '没有这条日程' });
+      const id = m[1];
+      if (!store.get().reminders.some(r => r.id === id)) return json(res, 404, { error: '没有这条日程' });
+      const tx = commitReminderRequest(res, () => store.updateReminder(id, { firedAt: store.nowISO() }));
+      if (tx) return json(res, 200, { reminder: tx.value });
+      return;
+    }
+
+    /*
+     * 交付物弹窗里的「其他 → 延后」：他给一句时间话，这里只挪这一条。
+     *
+     * 和聊天里改期用的是同一个 correct.dueFrom，所以「半小时后」「明天上午九点」
+     * 两处读出来一致，不会一个读对、一个读错。
+     *
+     * firedAt 一定要清：那是"这条已经提醒过了"的记号，只改 dueAt 不清它，
+     * 界面会显示"改到明天 10:00"，到了明天却一声不响——最难查的那种 bug。
+     */
+    m = p.match(/^\/api\/reminders\/([\w-]+)\/postpone$/);
+    if (m && req.method === 'POST') {
+      const body = await readBody(req);
+      const r = store.get().reminders.find(x => x.id === m[1]);
+      if (!r) return json(res, 404, { error: '没有这条日程' });
+      const text = String(body.text || '').trim().slice(0, 40);
+      if (!text) return json(res, 400, { error: '先说个时间，比如「半小时后」' });
+      const now = Date.now();
+      const mv = correct.dueFrom(text, r, now);
+      if (!mv) return json(res, 400, { error: '没听懂「' + text + '」，换个说法试试' });
+      /*
+       * 解析给出的「这个时间不成立」（已经过了、日期读不出来）要照它的话回 400。
+       * 以前这里只看 mv 有没有：`{error:'…'}` 也算"有"，于是一路走到
+       * mv.due.toISOString()——空指针，页面收到 500。原日程确实没改动，
+       * 但报成了"服务器故障"，人也以为改期坏了。
+       */
+      if (mv.error) return json(res, 400, { error: String(mv.error) });
+      if (!mv.due) return json(res, 400, { error: '没核对出可用的改期时间，原日程没有改动。' });
+      /*
+       * 他说的是"三点多"这种估摸的钟点：这条路只能落到一个具体时刻上，
+       * 硬落就是替他定了一个他没说的时间（三点多 → 15:00 或 00:00 都是编的）。
+       * 页面上的「延后」没有"再问一句"的地方，所以宁可不成，让他说个准点的。
+       */
+      if (mv.approx) {
+        return json(res, 400, {
+          error: '「' + text + '」这种估摸的钟点定不下来，说个准的（比如「三点半」「15:20」），说得准我才敢改。'
+        });
+      }
+
+      const patch = { dueAt: mv.due.toISOString(), done: false, firedAt: null };
+      // 只挪时间：原来那份交付物照旧留着，延后不等于换一份东西
+      patch.payload = r.payload;
+      if (mv.deadline) {
+        Object.assign(patch, { vague: false,
+          allDay: true, deadline: mv.deadline.word || '全天',
+          untilAt: null, leadMinutes: 0, leadAsked: true });
+      } else if (!mv.concrete) {
+        const e = new Date(mv.until || mv.due);
+        e.setHours(23, 59, 59, 999);
+        // 他说的只是个日子（"下周三"）：还是占位，到点不响铃，等他把钟点说出来
+        patch.vague = true;
+        patch.untilAt = e.toISOString();
+        patch.leadMinutes = null;
+        patch.leadAsked = true;
+      } else if (mv.until) patch.untilAt = mv.until.toISOString();
+      /*
+       * 改出来的时刻不能"就是现在"。
+       * 「现在」「马上」这类话本地解析会落到当前这一刻，落库之后立刻算到点，
+       * 弹窗一关又弹回来——看着就是"改成现在了"。要改就往将来改。
+       */
+      if (mv.due.getTime() < now + 60000) {
+        return json(res, 400, { error: '「' + text + '」落到的时间已经过了（或者就是现在），原日程没有改动，换个晚一点的时间。' });
+      }
+      /*
+       * 提前量得跟着新时间重新算。
+       * 原来设的是"提前一天叫我"，改到明天上午九点之后，提前一天正好是今天九点——
+       * 提醒时刻已经在过去，下一轮轮询就把它当成"到点了"再弹一次：
+       * 人会看到"日历写着明天九点，提醒却现在就响"。所以新提醒时刻不落在将来，
+       * 就把提前量收成 0（准时）——改到几点，几点说一声。
+       */
+      if (!patch.vague) {
+        const leadNow = patch.leadMinutes === undefined ? r.leadMinutes : patch.leadMinutes;
+        if (leadNow != null
+          && mv.due.getTime() - Math.max(0, Number(leadNow) || 0) * 60000 <= now + 5000) {
+          patch.leadMinutes = 0;
+        }
+      }
+      const checked = agenda.judge('', { ...r, ...patch, title: r.title,
+        vague: !mv.deadline && !mv.concrete, untilAt: patch.untilAt || null }, [], now, { resolved: true });
+      if (!checked.ok) return json(res, 400, { error: checked.reason === 'past-due'
+        ? '那个时间已经过了，原日程没有改动。' : '没核对出可用的改期时间，原日程没有改动。' });
+      // 只挪时间，原交付物保留；也不在主档案落盘前返回成功。
+      const tx = commitReminderRequest(res, () => store.updateReminder(r.id, patch));
+      if (tx) return json(res, 200, {
+        ok: true, reminder: tx.value, registered: true, when: correct.whenText(tx.value, now)
+      });
+      return;
+    }
+    /*
+     * 日历上的「提前 / 延后」：按这条日程自己的时间整段挪，不是按"现在"算。
+     *
+     * 和 postpone 的区别很重要：
+     *   postpone 收的是一句人话（"明天上午九点"），落在哪一刻由那句话定；
+     *   这里收的是"挪多少分钟"，加减的是这条日程原来的 dueAt。
+     * 以前日历上没有这个口子，改期只能绕到"其他 → 延后"里说一句话，
+     * 而那里的相对时间（"一小时"）是相对现在——一件明晚的事说"延后一小时"，
+     * 会被改成"从现在起一小时"，就是用户看到的"改成了当前时间"。
+     */
+    m = p.match(/^\/api\/reminders\/([\w-]+)\/shift$/);
+    if (m && req.method === 'POST') {
+      const body = await readBody(req);
+      const r = store.get().reminders.find(x => x.id === m[1]);
+      if (!r) return json(res, 404, { error: '没有这条日程' });
+      const oldDue = r.dueAt ? new Date(r.dueAt) : null;
+      if (!oldDue || isNaN(oldDue.getTime())) {
+        return json(res, 400, { error: '这条还没有具体时间，先给它定个时间。' });
+      }
+      const mins = body.days !== undefined
+        ? Math.round(Number(body.days) * 1440)
+        : Math.round(Number(body.minutes));
+      if (!Number.isFinite(mins) || !mins) return json(res, 400, { error: '挪多久？给我个分钟数。' });
+      if (Math.abs(mins) > 366 * 1440) return json(res, 400, { error: '一次最多挪一年。' });
+      const now = Date.now();
+      const delta = mins * 60000;
+      /*
+       * 已经响过、时间已经过去的那条（到点弹窗上点「延后」就是这种）：
+       * 拿过去那一刻当底，往后挪十五分钟也还是过去——所以底取"那一刻"和"现在"
+       * 里更晚的那个。还没到的那条（明晚八点）照旧从它自己的时间算，
+       * 挪一小时就是九点，不会跑到"现在 + 一小时"去。
+       */
+      const base = Math.max(oldDue.getTime(), now);
+      const due = new Date(base + delta);
+      const moved = due.getTime() - oldDue.getTime();
+      /*
+       * 往回挪到过去没有意义：日历上那一格会立刻变成"已经过了"，
+       * 提醒还会因为"时间是过去"被拒。这样的改法宁可不成，把话说清楚。
+       */
+      if (due.getTime() < now + 30000) {
+        return json(res, 400, {
+          error: '往前挪这么多就挪到今天之前了，原日程没有改动。换个近一点的时间，或者直接改到某天几点。'
+        });
+      }
+      const patch = { dueAt: due.toISOString(), done: false, firedAt: null };
+      // 只挪时间：原来那份交付物照旧留着
+      patch.payload = r.payload;
+      // 期限（"下周一之前"）还是期限：整天，响在截止那天最后一趟
+      if (r.allDay) Object.assign(patch, { allDay: true, deadline: r.deadline || '全天' });
+      /*
+       * 一段连着的事跟着整体挪，长度不变；只占着某一天的占位也按天挪，
+       * 落到那天的 00:00（占位本来就是整天）。
+       */
+      const oldUntil = r.untilAt ? new Date(r.untilAt) : null;
+      if (oldUntil && !isNaN(oldUntil.getTime())) {
+        patch.untilAt = new Date(oldUntil.getTime() + moved).toISOString();
+      }
+      if (r.vague) {
+        // 占位的就还是占位：只挪到另一天，别顺手把它变成"00:00 要办的事"
+        const dayShift = Math.round(moved / 864e5);
+        if (!dayShift) {
+          return json(res, 400, { error: '这条还没定几点，只在日历上占着整天——按天挪（1 天起），或者给它定个具体时间。' });
+        }
+        patch.vague = true;
+        const d0 = new Date(oldDue.getTime() + dayShift * 864e5);
+        d0.setHours(0, 0, 0, 0);
+        patch.dueAt = d0.toISOString();
+        const u0 = new Date(oldUntil && !isNaN(oldUntil.getTime())
+          ? oldUntil.getTime() + moved : due.getTime());
+        u0.setHours(23, 59, 59, 999);
+        patch.untilAt = u0.toISOString();
+      }
+      /*
+       * 提前量：挪完之后的提醒时刻要是已经过去，就收成准时。
+       * 不然"提前一天"的条被挪到明天，提醒时刻正好是今天此刻，下一轮就再弹一次。
+       */
+      if (!patch.vague) {
+        const lead = r.leadMinutes == null ? 0 : Math.max(0, Number(r.leadMinutes) || 0);
+        if (new Date(patch.dueAt).getTime() - lead * 60000 <= now + 5000) patch.leadMinutes = 0;
+      }
+      const checked = agenda.judge('', {
+        ...r, ...patch, title: r.title,
+        untilAt: patch.untilAt || null
+      }, [], now, { resolved: true });
+      if (!checked.ok) return json(res, 400, { error: checked.reason === 'past-due'
+        ? '那个时间已经过了，原日程没有改动。' : '没核对出可用的时间，原日程没有改动。' });
+      const tx = commitReminderRequest(res, () => store.updateReminder(r.id, patch));
+      if (tx) return json(res, 200, {
+        ok: true, reminder: tx.value, registered: true, when: correct.whenText(tx.value, now)
+      });
+      return;
     }
     m = p.match(/^\/api\/reminders\/([\w-]+)$/);
     if (m && req.method === 'POST') {
@@ -2389,7 +3152,13 @@ async function handle(req, res, u) {
       if (!r) return json(res, 404, { error: '没有这条日程' });
       const patch = {};
       if (body.title) patch.title = String(body.title).slice(0, 40);
-      if (body.dueAt !== undefined) patch.dueAt = body.dueAt;
+      if (body.dueAt !== undefined) {
+        const dueAt = reminderDate(body.dueAt);
+        if (dueAt === undefined) return json(res, 400, { error: '日程日期无效。' });
+        patch.dueAt = dueAt;
+        if (dueAt !== r.dueAt) patch.firedAt = null;
+        if (!dueAt) Object.assign(patch, { untilAt: null, vague: false });
+      }
       if (body.repeat) patch.repeat = body.repeat;
       // 换类别：只认那七个（store 里还会再校验一次，认不出的回落"其他"）
       if (body.cat !== undefined) patch.cat = body.cat;
@@ -2418,15 +3187,15 @@ async function handle(req, res, u) {
           patch.done = body.done;
         }
       }
-      const updated = store.updateReminder(m[1], patch);
-      // 他在记事簿里把时间定了 / 把这条做完了：留在这一条上的追问就不用再问了
-      store.syncPending();
-      return json(res, 200, { reminder: updated });
+      const tx = commitReminderRequest(res, () => store.updateReminder(r.id, patch));
+      if (tx) return json(res, 200, { reminder: tx.value, registered: true });
+      return;
     }
     if (m && req.method === 'DELETE') {
-      const ok = store.removeReminder(m[1]);
-      store.syncPending();
-      return json(res, ok ? 200 : 404, { ok });
+      if (!store.get().reminders.some(r => r.id === m[1])) return json(res, 404, { ok: false, error: '没有这条日程' });
+      const tx = commitReminderRequest(res, () => store.removeReminder(m[1]));
+      if (tx) return json(res, 200, { ok: true });
+      return;
     }
 
     // 批量处理：遗忘 / 修改 / 合并。放在单条删除之前，否则会被 :id 抢走
@@ -2577,8 +3346,37 @@ async function handle(req, res, u) {
         if (k === '__clear__') cfg.searchKey = '';
         else if (k) cfg.searchKey = k;
       }
+      /*
+       * 看图模型：可选。
+       *
+       * 主模型是纯文本的（deepseek 全系就是），它能陪你聊、能记事，就是看不见图。
+       * 这里单独填一个能看图的模型（glm-4v / qwen-vl / gpt-4o 这类），
+       * 图会先由它转成文字，再交给主模型——地址和 Key 留空就借上面的连接。
+       */
+      if (body.vision && typeof body.vision === 'object') {
+        const v = body.vision;
+        cfg.vision = cfg.vision || {};
+        if (typeof v.baseUrl === 'string') {
+          const u = v.baseUrl.trim();
+          if (u && !/^https?:\/\//i.test(u)) {
+            return json(res, 400, { error: '看图模型的地址要以 http:// 或 https:// 开头' });
+          }
+          cfg.vision.baseUrl = u.slice(0, 300);
+        }
+        if (typeof v.model === 'string') {
+          cfg.vision.model = v.model.trim().replace(/[^\w.\-:/@]/g, '').slice(0, 80);
+        }
+        if (typeof v.key === 'string') {
+          const k = v.key.trim();
+          if (k === '__clear__') cfg.vision.key = '';
+          else if (k) cfg.vision.key = k;
+        }
+      }
+      // 主模型换了，之前"看不看得见图"的结论就作废；顺手重新问一次
+      if (cfg.visionProbe && cfg.visionProbe.model !== String(cfg.model || '')) cfg.visionProbe = null;
       store.save();
-      return json(res, 200, { config: store.publicState().config });
+      warmVision(cfg);
+      return json(res, 200, { config: publicStateWithVision().config });
     }
 
     if (p === '/api/config/test' && req.method === 'POST') {
@@ -2767,6 +3565,19 @@ function onListening() {
     console.log('   口令   （没开：谁都能打开，也能替你删日程——只适合当场演示）');
   }
   console.log('   引擎   ' + (cfg.engine === 'llm' ? '大模型（' + cfg.model + '）' : '本地推理（未配置 Key，可在设置里接入）'));
+  /*
+   * 能不能看图，开机就说清楚。
+   * 这句是给人看的：他传图之前就知道"这个模型看不看得见"，
+   * 而不是发完一张截图，得到一段像模像样、其实没看见的回答。
+   */
+  if (cfg.engine === 'llm') {
+    const vs = vision.summary(store.get().config, { ocrReady: ocr.windows() });
+    console.log('   看图   ' + vs.text);
+    warmVision(store.get().config);
+  }
+  console.log('   识字   ' + (ocr.windows()
+    ? '本机系统识别（Windows.Media.Ocr）— 图片里的文字先在本机认出来，纯文本模型也能读'
+    : '这台机器不是 Windows，图片只能靠视觉模型'));
   console.log('   Office ' + (caps.officeAuto ? '本机 Word / Excel / PowerPoint' : '系统默认程序（文件照常生成）')
     + (caps.pdf ? '，可导 PDF' : ''));
   console.log('   档案   ' + path.resolve(process.env.SHERLOT_DATA || path.join(__dirname, 'data')));

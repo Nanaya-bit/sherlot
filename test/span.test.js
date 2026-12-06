@@ -193,8 +193,10 @@ ok('摘要写出来头和尾', /11\/25 09:00 起，到 11\/27/.test(digest), dig
 ok('还报了一共几天', /共 3 天/.test(digest), digest);
 
 ok('提示词要求给 untilAt', /untilAt/.test(prompts.buildAnalysis ? prompts.buildAnalysis({}, {}) : ''));
-ok('服务端会替模型补终点', /offline\.spanEnd\(text/.test(SERVER));
-ok('手动添加也收 untilAt', /untilAt: body\.untilAt/.test(SERVER));
+// 补终点这件事现在落在统一的时间解析里（lib/correct.dueFrom 调 offline.spanEnd），
+// 服务端只是把原话喂给它——判据跟着搬家，意思没变。
+ok('服务端会替模型补终点', /offline\.spanEnd\(/.test(fs.readFileSync(path.join(ROOT, 'lib/correct.js'), 'utf8')));
+ok('手动添加也收 untilAt', /const untilAt = reminderDate\(body\.untilAt\)/.test(SERVER));
 
 /* ------------------------------------------------------------------ */
 console.log('\n⑦ 日历与记事簿：整段都标，段首才写名字');

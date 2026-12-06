@@ -149,11 +149,14 @@ function main() {
   ok('普通日程不会被标成全天', !a3.allDay);
 
   /* ⑥b 模型把期限标成"待定"：这条也得响，不能安静地挂在日历上 */
+  // 规则挪到了 lib/settle.js（落库前对表），server.js 只做调用
+  const SETTLE = fs.readFileSync(path.join(__dirname, '..', 'lib', 'settle.js'), 'utf8');
   const SERVER = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
   ok('落库前：标成待定的期限不再直接放行',
-    /if \(r\.vague\) \{[\s\S]{0,200}?if \(!\(a && a\.allDay\)\) return r;/.test(SERVER));
+    /if \(r\.vague\) \{[\s\S]{0,220}?if \(!\(a && a\.allDay\)\) return r;/.test(SETTLE));
   ok('订正时连"等他说钟点"的身份一起摘掉',
-    /vague: false,\s*\n\s*allDay: true, deadline:/.test(SERVER));
+    /vague: false,\s*\n\s*allDay: true, deadline:/.test(SETTLE));
+  ok('落库前真的过了这一道', /settle\.time\(r, text, now/.test(SERVER));
 
   /* ⑥c 期限已经把日子说死了：三问里不再追问"这周几点" */
   const deepen = require('../lib/deepen');

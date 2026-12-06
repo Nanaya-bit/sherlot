@@ -663,8 +663,13 @@ console.log('\n── 10. 一处也不能退回去：抽出源码里的判据 �
     /function answerDeep[\s\S]{0,900}?store\.clearDeep\(\);\s*\n\s*return null;/.test(SRV));
   ok('服务端：改口优先于回答上一问（不把改口吞成答案）',
     /if \(profConflict\) \{\s*store\.clearDeep\(\);\s*\}\s*else \{/.test(SRV));
+  /*
+   * 这一条跟着主线走：三问缀在同一口气后面（a.text + deep.block），
+   * 普通"几点"不再单独留一个挂起；静默占位（quiet）那一种仍要留下补答入口，
+   * 所以判据是"除静默占位外清掉"，不是原来那句无条件的 a.pending = null。
+   */
   ok('服务端：本地路径把"几点"并进三问，不再单独问一遍',
-    /a\.pending = null;/.test(SRV) && /deepAsk/.test(SRV));
+    /if \(!a\.pending\?\.quiet\) a\.pending = null;/.test(SRV) && /a\.text \+ deep\.block/.test(SRV));
   ok('服务端：大模型路径也缀在同一口气里',
     /full \+= deep\.block/.test(SRV));
   ok('服务端：问过就挂起', /store\.setDeep\(deep\.session\)/.test(SRV));
@@ -723,6 +728,93 @@ console.log('\n── 10. 一处也不能退回去：抽出源码里的判据 �
   ok('没拆出新线索时不念旧账', !/室友吵架/.test(r3.text), r3.text);
 }
 
-console.log('\n' + (fail === 0 ? '全部通过' : '有失败') + '：' + pass + ' 项通过，' + fail + ' 项失败\n');
-fs.rmSync(DIR, { recursive: true, force: true });
-process.exit(fail ? 1 : 0);
+/* ------------------------------------------------------------------ */
+console.log('\n── 12. 先问几点，日程记上之后才接三问 ──');
+/* ------------------------------------------------------------------ */
+{
+  const p = deepen.plan('我周六打篮球', blank(), { now: NOW, timed: true });
+  ok('几点答完后补开三问：打球照开', !!p && p.topic === 'ball', p);
+  ok('补开的三问里不再有"几点"那一格', !!p && !p.session.items.some(i => i.kind === 'time'), p && p.session.items);
+  eq('只剩还没说的那一格', p && p.asks, ['现在什么水平？']);
+
+  const q = deepen.plan('周六去爬山', blank(), { now: NOW, timed: true });
+  eq('出门类补开：去哪儿 / 去几天 / 和谁去', q && q.session.items.map(i => i.key), ['where', 'days', 'with']);
+
+  const g = deepen.plan('明天交报告', blank(), { now: NOW, timed: true });
+  ok('通用的也不再问几点', !!g && !g.session.items.some(i => i.kind === 'time'), g && g.session.items);
+  eq('通用补开：到哪一步 / 要准备什么', g && g.asks, ['到哪一步了？', '要准备什么？']);
+
+  const s3 = blank();
+  s3.deepDone = { travel: new Date(NOW.getTime() - 864e5).toISOString() };
+  const p3 = deepen.plan('周六去爬山', s3, { now: NOW, timed: true });
+  ok('三天内问过出门，就不再问出门那三格', !p3 || !p3.session.items.some(i => i.key === 'where'), p3 && p3.session.items);
+}
+{
+  const st = blank();
+  const a = offline.respond('周六早上六点去爬山', st, { now: NOW });
+  const p = deepen.plan('周六早上六点去爬山', st, { now: NOW });
+  ok('说了钟点：日程直接落库', (a.reminders || []).length === 1, a.reminders);
+  ok('说了钟点：不挂"几点"', !(a.pending && a.pending.need === 'clock'), a.pending);
+  ok('说了钟点：三问照常问', !!p && p.session.items.length > 0, p);
+}
+{
+  const st = blank();
+  st.pending = { need: 'clock', title: '交报告', src: '周五交报告', askedAt: NOW.toISOString() };
+  eq('还挂着别的事的"几点"：补开也让路',
+    deepen.plan('周六去爬山', st, { now: NOW, timed: true }), null);
+  eq('挂着别的事的"几点"：仍不开三问',
+    deepen.plan('今天去打球了，好爽，明天继续', st, { now: NOW }), null);
+}
+{
+  const lib = fs.readFileSync(path.join(__dirname, '..', 'lib/deepen.js'), 'utf8');
+  ok('服务端：还要问几点的句子，这一轮不开三问', /clockFirst/.test(SRV) && /clockFirst[\s\S]{0,90}\?\s*planDeep/.test(SRV));
+  ok('服务端：日程落库后在同一气泡补开三问', /planDeep\(pend\.src[\s\S]{0,80}timed: true/.test(SRV) && /tail: deepAfter/.test(SRV));
+  ok('旧的"几点并进三问"已拆掉', !/deepPlan\.fold/.test(SRV) && !/\bfold\b/.test(lib));
+}
+
+console.log('\n── 13. 话题让模型来选：只在本地命中时问，答非所问就退回本地 ──');
+(async () => {
+  const llm = require('../lib/llm');
+  const hadAvail = llm.available;
+  const hadChat = llm.chat;
+  let calls = 0;
+  let reply = '';
+  llm.available = () => true;
+  llm.chat = async () => {
+    calls++;
+    if (reply === 'THROW') throw new Error('timeout');
+    return reply;
+  };
+  const choose = async (r, s) => { reply = r; calls = 0; return deepen.chooseTopic(s); };
+
+  eq('模型改选了聚会', await choose('{"topic":"social"}', '明天是我妈生日'), { id: 'social' });
+  eq('模型说都不是', await choose('{"topic":"none"}', '明天去医院看爷爷'), { none: true });
+  eq('编了个不存在的话题：当没问过', await choose('{"topic":"xxx"}', '明天是我妈生日'), null);
+  eq('回的不是 JSON：当没问过', await choose('我觉得是聚会', '明天是我妈生日'), null);
+  eq('话题字段不是字符串：当没问过', await choose('{"topic":5}', '明天是我妈生日'), null);
+  eq('模型超时或报错：当没问过', await choose('THROW', '明天是我妈生日'), null);
+  calls = 0;
+  eq('本地一个话题都没命中：不去问模型', await choose('{"topic":"ball"}', '今天天气不错'), null);
+  eq('没命中时一次都没调用', calls, 0);
+  llm.available = () => false;
+  eq('没接模型：不问也不报错', await choose('{"topic":"social"}', '明天是我妈生日'), null);
+  llm.available = () => true;
+
+  const p1 = deepen.plan('明天是我妈生日', blank(), { now: NOW, pick: { id: 'social' } });
+  eq('改选聚会后问的是聚会那三格', p1 && p1.session.items.map(i => i.key), ['who', 'where', 'bring']);
+  eq('模型说都不是：这一轮不开三问（题库和通用形状都不问）',
+    deepen.plan('明天去医院看爷爷', blank(), { now: NOW, pick: { none: true } }), null);
+  const blocked = blank();
+  blocked.deepDone = { social: new Date(NOW.getTime() - 864e5).toISOString() };
+  eq('改选的话题三天内问过：照旧不问',
+    deepen.plan('明天是我妈生日', blocked, { now: NOW, pick: { id: 'social' } }), null);
+  const kept = deepen.plan('明天是我妈生日', blank(), { now: NOW });
+  ok('不传 pick：仍是本地关键词那一套', !!kept && kept.topic === 'people', kept && kept.topic);
+
+  llm.available = hadAvail;
+  llm.chat = hadChat;
+
+  console.log('\n' + (fail === 0 ? '全部通过' : '有失败') + '：' + pass + ' 项通过，' + fail + ' 项失败\n');
+  fs.rmSync(DIR, { recursive: true, force: true });
+  process.exit(fail ? 1 : 0);
+})();

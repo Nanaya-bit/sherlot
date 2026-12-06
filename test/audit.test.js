@@ -20,18 +20,17 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const net = require('node:net');
+const http = require('node:http');
+const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
 
-const TMP = path.join(os.tmpdir(), 'sherlot-audit-' + process.pid);
-fs.rmSync(TMP, { recursive: true, force: true });
-fs.mkdirSync(TMP, { recursive: true });
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'sherlot-audit-'));
 process.env.SHERLOT_DATA = TMP;
 
 const store = require('../lib/store');
 const agenda = require('../lib/agenda');
 const offline = require('../lib/offline');
-
-const ROOT = path.join(__dirname, '..');
-const SERVER = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');
 
 let pass = 0, fail = 0;
 function ok(label, cond, extra) {
@@ -130,9 +129,10 @@ console.log('\n③ 本来就对：一个字都不动');
   ok('同一分钟算对得上', a.action === 'ok', a);
 }
 {
-  // 「三点多」这种本地只读到 15:00 的，模型给 15:20 更贴近他的话
+  // 约略钟点不是让模型代填分钟的许可。
   const a = offline.auditWhen('明天下午三点多开会', '开会', at(2026, 11, 26, 15, 20), NOW);
-  ok('「三点多」认模型的 15:20', a.action === 'ok' && hm(a.dueAt) === '15:20', a);
+  eq('「三点多」拒绝猜测的 15:20', [a.action, ymd(a.dueAt), hm(a.dueAt), a.ask?.approxClock],
+    ['vague', '2026-11-26', '00:00', '三点多']);
 }
 {
   // 本地完全读不出时间：不猜
@@ -185,7 +185,54 @@ console.log('\n⑤ 他没说几点：不许替他挑一个');
   ok('多任务句不乱降级', a.action === 'ok', a);
 }
 
-console.log('\n⑥ 落库：整天的那条不响铃');
+console.log('\n⑥ 事项分段：标题、钟点和跨度不能串到下一条');
+{
+  const candidates = text => offline.remindersOf(text, NOW);
+  const tasks = candidates('明天上午九点交报告，下午四点查验');
+  eq('短标题不拼进前一件事的报告', tasks.map(r => r.title), ['交报告', '查验']);
+  eq('只承接日期，不承接钟点', tasks.map(r => [ymd(r.dueAt), hm(r.dueAt)]), [
+    ['2026-11-26', '09:00'], ['2026-11-26', '16:00']
+  ]);
+  const spans = candidates('明天九点开会，为期五天，下午四点交材料');
+  eq('为期五天只属于开会', spans.map(r => [r.title, r.untilAt ? ymd(r.untilAt) : null]), [
+    ['开会', '2026-11-30'], ['交材料', null]
+  ]);
+  const paper = candidates('明早九点开始写论文，要写三天');
+  eq('同一事项的下一小句仍能补跨度', paper.map(r => [r.title, ymd(r.untilAt)]), [['写论文', '2026-11-28']]);
+  eq('前句是文档请求时，明确托付的「交」可以补对象',
+    candidates('帮我写一份工科导论报告，明早九点提醒我交').map(r => r.title), ['交工科导论报告']);
+  eq('路线号不是日期，标题要保留', candidates('明天12点坐三号线去开会').map(r => r.title), ['坐三号线去开会']);
+  eq('「开始对表」和「跟进部署窗口」是独立的动作',
+    candidates('明天15:40开始对表，16:20跟进部署窗口').map(r => [r.title, hm(r.dueAt)]),
+    [['对表', '15:40'], ['跟进部署窗口', '16:20']]);
+  eq('明确托付可把时间和事项分开说', candidates('提醒我：明天上午九点，校友签到')
+    .map(r => [r.title, hm(r.dueAt)]), [['校友签到', '09:00']]);
+  eq('带「中午」的回顾不创建日程', candidates('中午已经吃过饭了'), []);
+  eq('电影推荐不是日程', candidates('明天中午推荐一部电影'), []);
+  const left = offline.respond('明天九点开会，交报告', { messages: [], clues: [], reminders: [] }, { now: NOW });
+  eq('第二件没有钟点，保留为待补而不偷用九点', [left.pending?.title, left.pending?.day], ['交报告', '明天']);
+  const approximate = offline.respond('明天下午三点多开会', { messages: [], clues: [], reminders: [] }, { now: NOW });
+  eq('「三点多」不冒充已给准确的分钟', [approximate.reminders.length, approximate.pending?.title], [0, '开会']);
+  ok('追问保留用户说的钟点范围', /三点多/.test(approximate.text), approximate.text);
+}
+
+{
+  const ask = offline.clockAsk('明天开会', NOW);
+  const approx = offline.resolvePending(ask, '下午三点多', NOW);
+  eq('补钟点仍是约数，不写入整点', [approx?.reminder, approx?.reask?.approxClock], [undefined, '三点多']);
+  const exact = offline.resolvePending(approx?.reask || ask, '三点二十', NOW);
+  eq('等给出精确分钟，沿用约略回答里的下午', exact?.reminder && [ymd(exact.reminder.dueAt), hm(exact.reminder.dueAt)],
+    ['2026-11-26', '15:20']);
+  const next = offline.clockAsk('下周开会', NOW);
+  const day = offline.resolvePending(next, '周三大约15:00', NOW);
+  eq('按窗口确定周三，约数不写进提醒', [day?.reminder, day?.reask?.need, day?.reask?.approxClock],
+    [undefined, 'clock', '大约15:00']);
+  eq('约数一轮不丢已经明确的日期', day?.reask?.dueAt && ymd(day.reask.dueAt), '2026-12-02');
+  const other = offline.resolvePending(ask, '后天下午三点多体检', NOW);
+  eq('另一件带约数的事不能答进旧事项', other, null);
+}
+
+console.log('\n⑦ 落库：整天的那条不响铃');
 /* ------------------------------------------------------------------ */
 {
   store.clearMessages();
@@ -198,32 +245,349 @@ console.log('\n⑥ 落库：整天的那条不响铃');
   ok('不排提醒时间', agenda.notifyAt(item) === null, agenda.notifyAt(item));
 }
 
-console.log('\n⑦ 服务端：对表发生在落库之前');
-/* ------------------------------------------------------------------ */
-ok('落库前调了对表', /r = auditReminderTime\(r, text, send\)/.test(SERVER));
-ok('对表在总闸之前',
-  SERVER.indexOf('auditReminderTime(r, text, send)') < SERVER.indexOf('agenda.judge(judgeText, r'));
-ok('对表只看他这一句（不是拼了上文的 judgeText）',
-  /auditReminderTime\(r, text, send\)/.test(SERVER));
-ok('改过的时间写进日志，出事能查',
-  /时间按原话订正/.test(SERVER));
-ok('降级为整天的会给一句说明',
-  /没说几点，我先按整天记着，不响铃/.test(SERVER));
-ok('模糊的段（三周后）不经过对表',
-  // 占位照旧整条放过；唯一例外是这句话本身就是期限（"下周一之前"），那是要响的全天
-  /if \(r\.vague\) \{[\s\S]{0,220}?if \(!\(a && a\.allDay\)\) return r;/.test(SERVER));
-{
-  // 模型把「明天下午三点」算成今天 → 落到 sanitize 时已经是过去，会被整条扔掉。
-  // 所以在进 sanitize 之前就得改回来，否则"时间错"最后变成"事也丢了"。
-  const DET = fs.readFileSync(path.join(ROOT, 'lib/detective.js'), 'utf8');
-  ok('进 sanitize 之前先对表', /\.map\(r => auditModelTime\(r, text\)\)/.test(DET));
-  ok('对表排在 sanitize 前面',
-    DET.indexOf('auditModelTime(r, text)') < DET.indexOf('sanitizeReminder(r)'));
+// 真走聊天 SSE，直接重读主档案。只有内存里出现 reminder 不算记成功。
+async function withApp(run, config, reminders = []) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sherlot-agenda-http-'));
+  const file = path.join(dir, 'state.json');
+  const readDisk = () => JSON.parse(fs.readFileSync(file, 'utf8'));
+  const root = path.join(__dirname, '..');
+  let child, exited, stderr = '';
+  try {
+    fs.writeFileSync(file, JSON.stringify({ messages: [], clues: [], reminders }), 'utf8');
+    if (config) fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify(config), 'utf8');
+    const socket = net.createServer();
+    await new Promise((resolve, reject) => socket.once('error', reject).listen(0, '127.0.0.1', resolve));
+    const port = socket.address().port;
+    await new Promise(resolve => socket.close(resolve));
+    const base = 'http://127.0.0.1:' + port;
+    child = spawn(process.execPath, ['server.js'], {
+      cwd: root,
+      env: { ...process.env, PORT: String(port), SHERLOT_HOST: '127.0.0.1', SHERLOT_DATA: dir,
+        SHERLOT_OFFLINE: config ? '0' : '1', SHERLOT_NO_OPEN: '1', SHERLOT_KEY_ALL: '0' },
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    exited = new Promise(resolve => child.once('close', resolve));
+    child.stderr.setEncoding('utf8').on('data', s => { stderr += s; });
+    await new Promise((resolve, reject) => {
+      let out = '';
+      const timer = setTimeout(() => reject(new Error('启动超时：' + out)), 8000);
+      child.stdout.setEncoding('utf8').on('data', s => {
+        out += s;
+        if (out.includes('地址') && out.includes(base)) { clearTimeout(timer); resolve(); }
+      });
+      child.once('close', code => { clearTimeout(timer); reject(new Error('服务已退出：' + code)); });
+      child.once('error', e => { clearTimeout(timer); reject(e); });
+    });
+    async function request(route, method = 'GET', data) {
+      return fetch(base + route, {
+        method, headers: { 'content-type': 'application/json' },
+        body: data === undefined ? undefined : JSON.stringify(data), signal: AbortSignal.timeout(10000)
+      });
+    }
+    async function chat(text, opt = {}) {
+      const response = await request('/api/chat', 'POST', { text, mode: 'chat', conv: 'agenda-http', ...opt });
+      assert.equal(response.status, 200);
+      const events = [...(await response.text()).matchAll(/^event: (\w+)\r?\ndata: ([^\r\n]+)/gm)]
+        .map(m => ({ name: m[1], data: JSON.parse(m[2]) }));
+      const message = events.find(e => e.name === 'message')?.data.message;
+      assert.ok(message && events.at(-1)?.name === 'done', JSON.stringify(events.map(e => e.name)));
+      return { events, reply: message.content, message, regs: events.filter(e => e.data.registered === true) };
+    }
+    async function state() {
+      const res = await request('/api/state');
+      assert.equal(res.status, 200);
+      return res.json();
+    }
+    await run({ chat, state, request, readDisk, blocker: file + '.tmp' });
+  } catch (e) {
+    if (stderr) console.error(stderr);
+    throw e;
+  } finally {
+    if (child) { child.kill(); await exited; }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
 
-/* ------------------------------------------------------------------ */
-try { store.flush(); } catch (_) { }
-try { fs.rmSync(TMP, { recursive: true, force: true }); } catch (_) { }
+// 只收回环请求和虚拟 Key；不读用户的配置，也不调用真实模型。
+async function withGateway(run) {
+  const apiKey = 'sherlot-local-test-key-not-real';
+  const calls = [];
+  const gateway = http.createServer(async (req, res) => {
+    try {
+      assert.equal(req.url, '/v1/chat/completions');
+      assert.equal(req.headers.authorization, 'Bearer ' + apiKey);
+      let input = '';
+      for await (const chunk of req.setEncoding('utf8')) input += chunk;
+      const body = JSON.parse(input);
+      const system = body.messages[0].content;
+      const analysis = system.includes('只输出 JSON 对象的推理内核');
+      calls.push(analysis ? 'analysis' : body.stream ? 'stream' : 'other');
+      if (body.stream) {
+        // 若把日程确认交给自由正文，即使故障也会先发出这句。
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        for (const content of ['已经记', '进日历，明天一定会提醒你。']) {
+          res.write('data: ' + JSON.stringify({ choices: [{ delta: { content } }] }) + '\n\n');
+        }
+        return res.end('data: [DONE]\n\n');
+      }
+      const content = analysis ? JSON.stringify({
+        reminders: [
+          { title: '标准校准', dueAt: '2000-01-01T03:20:00Z', untilAt: '2099-01-01T00:00:00Z',
+            cat: 'work', repeat: 'daily', detail: '未提及的外地地址' },
+          { title: '买机票', dueAt: '2099-01-01T15:00:00Z', cat: 'life' }
+        ]
+      }) : '{}';
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+    } catch (err) {
+      res.writeHead(500);
+      res.end(err.message);
+    }
+  });
+  await new Promise((resolve, reject) => gateway.once('error', reject).listen(0, '127.0.0.1', resolve));
+  try {
+    await run({ calls, config: { apiKey, model: 'sherlot-test', baseUrl: 'http://127.0.0.1:' + gateway.address().port } });
+  } finally {
+    await new Promise(resolve => gateway.close(resolve));
+  }
+}
 
-console.log('\n时间对表：' + pass + ' 项通过，' + fail + ' 项失败');
-process.exit(fail ? 1 : 0);
+async function main() {
+  console.log('\n⑧ 真实接口：写不进主档案，不能报成功，原回答仍可重试');
+  await withApp(async ({ chat, state, readDisk, blocker }) => {
+    const asked = await chat('提醒我交报告');
+    assert.match(asked.reply, /几点|什么时候|时间/);
+    assert.equal((await state()).pending.title, '交报告');
+    fs.mkdirSync(blocker);
+    const failed = await chat('明天上午九点');
+    assert.match(failed.reply, /没存进本地档案/);
+    assert.equal(failed.regs.length, 0);
+    assert.equal((await state()).pending.title, '交报告');
+    assert.equal(readDisk().reminders.length, 0);
+    fs.rmdirSync(blocker);
+    const retried = await chat('明天上午九点');
+    assert.equal(retried.regs.length, 1);
+    assert.match(retried.reply, /记(?:下|进)|日历/);
+    assert.ok(retried.events.indexOf(retried.regs[0]) < retried.events.findIndex(e => e.name === 'delta'));
+    const item = retried.regs[0].data.reminder;
+    const view = await state();
+    const disk = readDisk();
+    assert.equal(view.reminders.find(r => r.id === item.id)?.dueAt, item.dueAt);
+    assert.equal(disk.reminders.find(r => r.id === item.id)?.dueAt, item.dueAt);
+    assert.equal(view.pending, null);
+    assert.equal(disk.pending, null);
+    assert.equal(hm(item.dueAt), '09:00');
+    ok('失败保留待补；重试先登记再回复，状态接口与磁盘是同一条', true);
+  });
+
+  console.log('\n⑧ 手动录入：失败不吞占位，成功回执返回实际保存的记录');
+  await withApp(async ({ chat, state, request, readDisk, blocker }) => {
+    await chat('我想去吃Wallis 中餐');
+    const { regs } = await chat('今天就去吃');
+    assert.equal(regs.length, 1);
+    const slot = regs[0].data.reminder;
+    const due = new Date();
+    due.setDate(due.getDate() + 1);
+    due.setHours(18, 20, 0, 0);
+    const body = { title: slot.title, dueAt: due.toISOString(), leadMinutes: 30, repeat: 'none' };
+
+    const invalid = await request('/api/reminders', 'POST', { ...body, dueAt: 'not-a-date' });
+    assert.equal(invalid.status, 400);
+    fs.mkdirSync(blocker);
+    const failed = await request('/api/reminders', 'POST', body);
+    assert.equal(failed.status, 503);
+    const error = await failed.json();
+    assert.match(error.error, /没存进本地档案/);
+    assert.notEqual(error.registered, true);
+    for (const records of [(await state()).reminders, readDisk().reminders]) {
+      assert.deepEqual(records.map(r => [r.id, r.dueAt, r.vague]), [[slot.id, slot.dueAt, true]]);
+    }
+    fs.rmdirSync(blocker);
+
+    const response = await request('/api/reminders', 'POST', body);
+    assert.equal(response.status, 200);
+    const saved = await response.json();
+    assert.equal(saved.registered, true);
+    assert.deepEqual(saved.absorbed, [slot.id]);
+    const item = saved.reminder;
+    assert.notEqual(item.id, slot.id);
+    assert.deepEqual([item.title, item.dueAt, item.leadMinutes, item.cat, item.vague],
+      [slot.title, body.dueAt, 30, 'life', false]);
+    const again = await request('/api/reminders', 'POST', body).then(r => r.json());
+    assert.deepEqual([again.registered, again.duplicate, again.reminder.id], [true, 'skip', item.id]);
+    assert.equal(again.absorbed, undefined, '重复回执不能重报此前已被吸收的占位');
+    for (const records of [(await state()).reminders, readDisk().reminders]) {
+      assert.deepEqual(records.map(r => [r.id, r.dueAt, r.leadMinutes]), [[item.id, body.dueAt, 30]]);
+    }
+    ok('无效日期与写入失败不改列表；重试吸收占位，重复提交不新增也不误报', true);
+  });
+
+  console.log('\n⑨ 真实接口：承接 Wallis，保留今天，不从回顾里登记');
+  await withApp(async ({ chat, state, readDisk, request }) => {
+    const before = await chat('我想去吃Wallis 中餐');
+    assert.equal(before.regs.length, 0);
+    const decided = await chat('今天就去吃');
+    assert.equal(decided.regs.length, 1, decided.reply);
+    const item = decided.regs[0].data.reminder;
+    const start = decided.events.find(e => e.name === 'start').data;
+    assert.match(item.title, /吃\s*Wallis\s*中餐/i);
+    assert.equal(item.cat, 'life');
+    assert.equal(ymd(item.dueAt), ymd(start.at));
+    assert.equal(item.vague, true);
+    assert.equal(agenda.notifyAt(item), null);
+    assert.match(decided.reply, /已记进日历：今天/);
+    assert.ok(decided.events.indexOf(decided.regs[0]) < decided.events.findIndex(e => e.name === 'delta'));
+    for (const snapshot of [await state(), readDisk(), decided.events.at(-1).data.state]) {
+      const records = snapshot.reminders.filter(r => r.id === item.id);
+      assert.deepEqual(records.map(r => [r.title, r.cat, r.dueAt, r.vague]), [[item.title, 'life', item.dueAt, true]]);
+      assert.equal(snapshot.messages.find(m => m.id === start.messageId)?.content, '今天就去吃');
+    }
+    for (const text of ['今天中午开会了', '今天下午开完会了', '中午刷到一条有人开会的视频']) {
+      const review = await chat(text);
+      assert.equal(review.regs.length, 0, review.reply);
+      assert.doesNotMatch(review.reply, /已记进日历|已登记/);
+    }
+    assert.equal((await state()).reminders.length, 1);
+    assert.equal(readDisk().reminders.length, 1);
+    assert.equal((await request('/api/reminders/due').then(r => r.json())).due.length, 0);
+    ok('Wallis 标题、生活分类、当天日期和静默状态在三份记录一致；回顾不新增', true);
+  });
+
+  console.log('\n⑩ 回环模型：只信能对回原话的事项，正式回执必须晚于落盘');
+  await withGateway(async ({ calls, config }) => withApp(async ({ chat, state, readDisk, blocker }) => {
+    const text = '明天下午三点举行标准校准，为期三天';
+    fs.mkdirSync(blocker);
+    const failed = await chat(text);
+    assert.ok(calls.includes('analysis'), '正式活动应实际调用结构化模型候选');
+    assert.equal(calls.includes('stream'), false, '登记不依赖自由正文');
+    assert.equal(failed.regs.length, 0);
+    assert.match(failed.reply, /没存进本地档案/);
+    assert.doesNotMatch(failed.reply, /已经记进日历|一定会提醒/);
+    assert.equal((await state()).reminders.length, 0);
+    assert.equal(readDisk().reminders.length, 0);
+    fs.rmdirSync(blocker);
+
+    const result = await chat(text);
+    const start = result.events.find(e => e.name === 'start').data;
+    const startDay = new Date(start.at);
+    startDay.setDate(startDay.getDate() + 1);
+    const lastDay = new Date(startDay);
+    lastDay.setDate(lastDay.getDate() + 2);
+    assert.equal(result.regs.length, 1);
+    assert.ok(result.events.indexOf(result.regs[0]) < result.events.findIndex(e => e.name === 'delta'));
+    const item = result.regs[0].data.reminder;
+    assert.deepEqual([item.title, ymd(item.dueAt), hm(item.dueAt), ymd(item.untilAt), item.cat, item.repeat],
+      ['举行标准校准', ymd(startDay), '15:00', ymd(lastDay), 'work', 'none']);
+    assert.doesNotMatch(`${result.reply} ${item.detail}`, /2000|2099|买机票|外地地址/);
+    for (const snapshot of [await state(), readDisk(), result.events.at(-1).data.state]) {
+      assert.deepEqual(snapshot.reminders.map(r => [r.id, r.dueAt, r.untilAt, r.cat]), [[item.id, item.dueAt, item.untilAt, 'work']]);
+    }
+    const separate = await chat('后天下午四点举行标准校准，中午刷到有人培训五天的消息');
+    assert.equal(separate.regs.length, 1);
+    assert.equal(separate.regs[0].data.reminder.untilAt, null, '旁话里的五天不能补给校准');
+    ok('模型标题能得到原话证实才采用；实际时刻、跨度、回执和磁盘一致', true);
+  }, config));
+
+  console.log('\n⑪ 改期与删除：不猜钟点，提交失败时不改旧记录');
+  const tomorrow = new Date();
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  tomorrow.setHours(11, 0, 0, 0);
+  const original = {
+    id: 'local-audit-appointment', title: '体检', dueAt: tomorrow.toISOString(), untilAt: null,
+    leadMinutes: 30, leadAsked: true, done: false, vague: false, repeat: 'none', cat: 'health',
+    createdAt: new Date().toISOString(), firedAt: new Date().toISOString(),
+    payload: { type: 'note', title: '体检清单', body: '带身份证' }, payloadStatus: 'ready', payloadTried: true
+  };
+  await withApp(async ({ chat, state, request, readDisk, blocker }) => {
+    const route = '/api/reminders/' + original.id;
+    const apiMove = text => request(route + '/postpone', 'POST', { text });
+    const select = r => [r.id, r.dueAt, r.untilAt ?? null, !!r.vague, r.leadMinutes, r.firedAt, r.payload];
+    const snapshots = async (want, turn) => {
+      const states = [await state(), readDisk()];
+      if (turn) states.push(turn.events.at(-1).data.state);
+      for (const s of states) assert.deepEqual(s.reminders.map(select), want ? [select(want)] : []);
+    };
+    const approximate = await chat('体检改到明天下午三点多');
+    assert.equal(approximate.regs.length, 0, approximate.reply);
+    assert.match(approximate.reply, /三点多/);
+    assert.doesNotMatch(approximate.reply, /改好了|已经改|15:00/);
+    assert.equal((await state()).pending.moveId, original.id);
+    await snapshots(original, approximate);
+
+    const webApprox = await apiMove('明天下午三点多');
+    assert.equal(webApprox.status, 400);
+    assert.match((await webApprox.json()).error, /三点多/);
+    const webPast = await apiMove('昨天上午九点');
+    assert.equal(webPast.status, 400);
+    assert.match((await webPast.json()).error, /已经过了/);
+    await snapshots(original);
+
+    fs.mkdirSync(blocker);
+    const failed = await chat('三点二十');
+    assert.equal(failed.regs.length, 0);
+    assert.match(failed.reply, /没存进本地档案/);
+    assert.equal((await state()).pending.moveId, original.id);
+    assert.equal((await apiMove('后天下午四点')).status, 503);
+    assert.equal((await request(route, 'DELETE')).status, 503);
+    await snapshots(original, failed);
+    fs.rmdirSync(blocker);
+
+    const fixed = await chat('三点二十');
+    const moved = fixed.regs[0]?.data.reminder;
+    assert.ok(moved && fixed.regs[0].name === 'reminder_update', fixed.reply);
+    assert.ok(fixed.events.indexOf(fixed.regs[0]) < fixed.events.findIndex(e => e.name === 'delta'));
+    assert.deepEqual([moved.id, ymd(moved.dueAt), hm(moved.dueAt), moved.leadMinutes, moved.firedAt, moved.payload],
+      [original.id, ymd(tomorrow), '15:20', 30, null, original.payload]);
+    await snapshots(moved, fixed);
+
+    const span = await chat('体检改到明天下午三点二十，为期三天');
+    const ranged = span.regs[0]?.data.reminder;
+    const tail = new Date(tomorrow);
+    tail.setDate(tail.getDate() + 2);
+    assert.ok(ranged, span.reply);
+    assert.deepEqual([ranged.dueAt, ymd(ranged.untilAt), ranged.vague, ranged.leadMinutes, ranged.payload],
+      [moved.dueAt, ymd(tail), false, 30, original.payload]);
+    assert.match(span.reply, /15:20.*起，到/);
+    await snapshots(ranged, span);
+
+    const past = await chat('体检改到昨天下午两点，为期三天');
+    assert.equal(past.regs.length, 0, past.reply);
+    assert.match(past.reply, /已经过了/);
+    await snapshots(ranged, past);
+
+    const quiet = await apiMove('后天下午');
+    assert.equal(quiet.status, 200);
+    const slot = (await quiet.json()).reminder;
+    assert.equal(slot.vague, true);
+    assert.equal(agenda.notifyAt(slot), null);
+    assert.deepEqual([slot.id, hm(slot.dueAt), slot.leadMinutes, slot.payload], [original.id, '00:00', null, original.payload]);
+    await snapshots(slot);
+    const precise = await apiMove('后天下午四点，为期三天');
+    assert.equal(precise.status, 200);
+    const ready = (await precise.json()).reminder;
+    assert.deepEqual([ready.id, hm(ready.dueAt), ready.vague, agenda.spanDays(ready), ready.payload],
+      [original.id, '16:00', false, 3, original.payload]);
+    await snapshots(ready);
+
+    fs.mkdirSync(blocker);
+    const failedDelete = await chat('取消体检');
+    assert.equal(failedDelete.events.some(e => e.name === 'reminder_remove'), false);
+    assert.match(failedDelete.reply, /没存进本地档案/);
+    await snapshots(ready, failedDelete);
+    fs.rmdirSync(blocker);
+    const deleted = await chat('取消体检');
+    assert.equal(deleted.events.find(e => e.name === 'reminder_remove')?.data.id, original.id, deleted.reply);
+    await snapshots(null, deleted);
+    ok('聊天和网页共用改期精度；真实接口、聊天回执、磁盘及删除结果一致', true);
+  }, null, [original]);
+}
+
+main().catch(e => {
+  fail++;
+  console.error(e);
+}).finally(() => {
+  store.dispose();
+  fs.rmSync(TMP, { recursive: true, force: true });
+  console.log('\n时间对表：' + pass + ' 项通过，' + fail + ' 项失败');
+  process.exitCode = fail ? 1 : 0;
+});

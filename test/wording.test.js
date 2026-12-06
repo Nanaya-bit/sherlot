@@ -155,9 +155,16 @@ console.log('\n── 2. 改写通过了才许发出去 ──');
     const OFF = fs.readFileSync(path.join(__dirname, '..', 'lib', 'offline.js'), 'utf8');
     ok('server 引入了措辞层', /require\('\.\/lib\/wording'\)/.test(SRV));
     ok('有一层"先改写再念"的短句入口', /async function speakLine\(/.test(SRV));
-    ok('补时间/纠正/问句/占位补点都走它', (SRV.match(/await speakLine\(/g) || []).length >= 5);
+    /*
+     * 改写要等一次模型往返（两秒上下），而他正在等这句结果。
+     * 所以只让"需要人味"的那几处走措辞层（改期/补时间/问句/本地模板那句），
+     * 其余照本地模板念——事实由本地定死，说法才交出去。
+     * 每一句都改写就等于把最要紧的等待又拖长一截。
+     */
+    ok('改期/补时间/问句这几处走措辞层', (SRV.match(/await speakLine\(/g) || []).length >= 4,
+      (SRV.match(/await speakLine\(/g) || []).length);
     ok('本地引擎那句话也过一遍', /wording\.say\(a\.text/.test(SRV));
-    ok('改写后消息标记为大模型引擎', /engine: voiced \? 'llm' : 'local'/.test(SRV));
+    ok('改写后消息标记为大模型引擎', /voiced \? 'llm' : 'local'/.test(SRV));
     ok('提示词里不再教它把拆词说出来', !/允许把这套拆法说给用户听/.test(PROMPT));
     ok('提示词里明说拆词只在心里', /一个字都不说出口/.test(PROMPT));
     ok('提示词里有"聊天的时候"', /【聊天的时候，别当客服】/.test(PROMPT));

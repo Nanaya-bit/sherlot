@@ -41,7 +41,9 @@ const S = {
   // 正在改哪一条的类别（展开那排颜色按钮）；null = 没在改
   catPick: null,
   // 外观：当前主题 id（真正生效的是 <style id="themeVars"> 里那套变量）
-  theme: ''
+  theme: '',
+  // 对话这一屏先画多少条旧话（翻更早的时候一页页加，见 renderFeed）
+  feedShown: 200
 };
 
 const VIEW_META = {
@@ -680,36 +682,123 @@ function renderAttachChip() {
   $('#acX').onclick = () => { S.pendingFile = null; renderAttachChip(); };
 }
 
+/*
+ * 回形针点开时，资源管理器里能看见哪些文件。
+ *
+ * 这里原来只有文档和代码，**没有图片**：于是在资源管理器里根本看不到 png/jpg，
+ * 只能先切到"所有文件"才选得到——看着就像"不让我传图"。
+ * 拖拽不受这个列表限制，于是会出现"拖进去行、点按钮不行"的怪事。
+ */
+const IMAGE_ACCEPT = '.png,.jpg,.jpeg,.gif,.bmp,.webp';
+const MAIN_ACCEPT = IMAGE_ACCEPT
+  + ',.docx,.xlsx,.xlsm,.pptx,.pdf,.txt,.md,.csv,.json,.log'
+  + ',.py,.js,.ts,.java,.cpp,.c,.h,.go,.rs,.html,.css,.xml,.yml,.yaml';
+
 function bindAttach() {
   const inp = document.createElement('input');
   inp.type = 'file';
   inp.hidden = true;
-  inp.accept = '.txt,.md,.csv,.json,.log,.docx,.xlsx,.pptx,.pdf,.txt,.py,.js,.ts,.java,.cpp,.c,.h,.go,.rs,.html,.css,.xml,.yml,.yaml';
+  inp.accept = MAIN_ACCEPT;
   document.body.appendChild(inp);
   $('#attach').onclick = () => inp.click();
   inp.onchange = async () => {
     const f = inp.files && inp.files[0];
     inp.value = '';
-    if (!f) return;
-    if (f.size > 20 * 1024 * 1024) return toast('文件超过 20MB，先挑关键部分', 'bad');
-    toast('正在读这份文件…');
-    const b64 = await new Promise((resolve, reject) => {
-      const r = new FileReader();
-      r.onload = () => resolve(String(r.result).replace(/^data:[^,]*,/, ''));
-      r.onerror = reject;
-      r.readAsDataURL(f);
-    }).catch(() => '');
-    if (!b64) return toast('读不到这个文件', 'bad');
-    try {
-      const r = await api('/api/upload', { method: 'POST', body: { name: f.name, data: b64 } });
-      S.state = r.state;
-      S.pendingFile = r.file;
-      renderAttachChip();
-      toast(r.file.ok ? '读到了《' + r.file.name + '》' + r.file.chars + ' 字' : r.file.note, r.file.ok ? '' : 'bad');
-    } catch (e) {
-      toast('上传失败：' + e.message, 'bad');
-    }
+    await uploadFile(f);
   };
+}
+
+/**
+ * 把一份文件读进"待发送"，点按钮挑的和拖进来的走同一条路。
+ * 拆出来是为了拖拽用：两处各写一遍，限额、提示、失败说法迟早会走岔。
+ */
+async function uploadFile(f) {
+  if (!f) return;
+  if (!f.size && !f.name) return toast('这个不像是个文件', 'bad');
+  if (f.size > 20 * 1024 * 1024) return toast('文件超过 20MB，先挑关键部分', 'bad');
+  if (S.sending) return toast('等这一句说完再传', 'bad');
+  toast('正在读这份文件…');
+  const b64 = await new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result).replace(/^data:[^,]*,/, ''));
+    r.onerror = reject;
+    r.readAsDataURL(f);
+  }).catch(() => '');
+  if (!b64) return toast('读不到这个文件', 'bad');
+  try {
+    const r = await api('/api/upload', { method: 'POST', body: { name: f.name, data: b64 } });
+    S.state = r.state;
+    S.pendingFile = r.file;
+    renderAttachChip();
+    /*
+     * 图片和文档要说不一样的话。
+     * 文档说"读到多少字"；图片没有字可读，说了反而像失败。
+     * 而当前模型看不看得见图，也得在这时候就说——别等他发出去，
+     * 拿到一段像模像样、其实没看见图的回答。
+     */
+    const file = r.file;
+    if (!file.ok) {
+      toast(file.note || '这个文件读不出来', 'bad');
+    } else if (file.kind === 'image') {
+      const meta = file.meta || {};
+      const dim = meta.width && meta.height ? ' · ' + meta.width + '×' + meta.height : '';
+      const fact = '图拿在手上：' + (meta.format || '图片') + dim;
+      const vs = r.vision || {};
+      if (vs.level === 'see') toast(fact + '，发出去它就能看');
+      else if (vs.level === 'proxy') toast(fact + '，发出去会先由看图模型转成文字');
+      else if (vs.level === 'ocr') {
+        const n = (r.ocr && r.ocr.chars) || file.chars || 0;
+        toast(fact + '，本机认出了 ' + n + ' 字，发出去它照着文字答');
+      } else {
+        toast(fact + '。这张图本机也没认出字来——换成能看图的模型，或在设置里填「看图模型」', 'bad');
+      }
+    } else {
+      toast('读到了《' + file.name + '》' + (file.chars || 0) + ' 字');
+    }
+  } catch (e) {
+    toast('上传失败：' + e.message, 'bad');
+  }
+}
+
+/*
+ * 拖文件进来这套监听逻辑在 js/drop.js 里（主对话和工坊共用一份，那边能单测）。
+ * 这里只负责：哪个视图、哪块蒙层、收下的文件交给谁。
+ */
+function bindDropFile() {
+  SherlotDrop.bindDropTarget({
+    view: '.view[data-view="chat"]',
+    zone: '#dropZone',
+    onFile: f => uploadFile(f),
+    onMany: files => toast('一次读一份，先来「' + files[0].name + '」'),
+    onReject: msg => toast(msg, 'bad')
+  });
+  SherlotDrop.bindDropGuard({
+    views: ['.view[data-view="chat"]', '.view[data-view="workshop"]'],
+    toast
+  });
+}
+
+/**
+ * 工坊里也能直接拖进来。
+ *
+ * 以前只有主对话绑了 drop，工坊这块压根没接：拖到工坊的输入框上，
+ * 浏览器默认拿文件去开新页面（或者什么都不发生），手上那张图进不来。
+ * 工坊收下的文件不能走 uploadFile——那是主对话的附件位（S.pendingFile），
+ * 得走 uploadWsFile，落到这个模块自己的 S.wsFile 上。
+ */
+function bindWsDropFile() {
+  SherlotDrop.bindDropTarget({
+    view: '.view[data-view="workshop"]',
+    zone: '#wsDropZone',
+    ready: () => !!(S.ws && S.ws.active),
+    reject: '先进一个模块，再把文件拖进来',
+    onReject: msg => toast(msg, 'bad'),
+    onMany: files => toast('一次读一份，先来「' + files[0].name + '」'),
+    onFile: f => {
+      if (S.wsUploading) return toast('上一份还在读，等它读完再拖', 'bad');
+      return uploadWsFile(f);
+    }
+  });
 }
 
 /* -- 工坊里的附件：输入框最右侧的回形针 -- */
@@ -731,6 +820,61 @@ function renderWsChip() {
   if (x) x.onclick = () => { S.wsFile = null; renderWsChip(); };
 }
 
+/**
+ * 工坊里的附件：和主对话走同一条上传接口，只是落在 S.wsFile。
+ *
+ * 抽出来是因为**粘贴**不经过 <input>，没有 onchange 可挂——
+ * 截图以后 Ctrl+V 是这里最常用的一条路，以前那条路压根没接线。
+ */
+async function uploadWsFile(f) {
+  if (!f) return;
+  if (f.size > 20 * 1024 * 1024) return toast('文件超过 20MB，先挑关键部分', 'bad');
+  if (S.sending) return toast('等这一句说完再传', 'bad');
+  if (!(S.ws && S.ws.active)) return toast('先进一个模块，再传文件', 'bad');
+
+  const btn = $('#wsAttach');
+  S.wsUploading = true;
+  if (btn) btn.classList.add('busy');
+  toast('正在读这份文件…');
+  try {
+    const b64 = await new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(String(r.result).replace(/^data:[^,]*,/, ''));
+      r.onerror = reject;
+      r.readAsDataURL(f);
+    }).catch(() => '');
+    if (!b64) throw new Error('读不到这个文件');
+    const r = await api('/api/upload', { method: 'POST', body: { name: f.name, data: b64 } });
+    S.state = r.state || S.state;
+    syncWs(S.state);
+    S.wsFile = r.file;
+    renderWsChip();
+    if (!r.file.ok) {
+      toast(r.file.note || '这个文件读不出正文', 'bad');
+    } else if (r.file.kind === 'image') {
+      const meta = r.file.meta || {};
+      const dim = meta.width && meta.height ? ' · ' + meta.width + '×' + meta.height : '';
+      const fact = '图拿在手上：' + (meta.format || '图片') + dim;
+      const vs = r.vision || {};
+      if (vs.level === 'see') toast(fact + '，发出去它就能看');
+      else if (vs.level === 'proxy') toast(fact + '，发出去会先由看图模型转成文字');
+      else if (vs.level === 'ocr') {
+        const n = (r.ocr && r.ocr.chars) || r.file.chars || 0;
+        toast(fact + '，本机认出了 ' + n + ' 字，发出去它照着文字答');
+      } else {
+        toast(fact + '。这张图本机也没认出字来——换成能看图的模型，或在设置里填「看图模型」', 'bad');
+      }
+    } else {
+      toast('读到了《' + r.file.name + '》' + (r.file.chars || 0) + ' 字');
+    }
+  } catch (e) {
+    toast('上传失败：' + e.message, 'bad');
+  } finally {
+    S.wsUploading = false;
+    if (btn) btn.classList.remove('busy');
+  }
+}
+
 function bindWsAttach() {
   const btn = $('#wsAttach');
   if (!btn) return;
@@ -744,41 +888,48 @@ function bindWsAttach() {
   inp.onchange = async () => {
     const f = inp.files && inp.files[0];
     inp.value = '';
-    if (!f) return;
-    if (f.size > 20 * 1024 * 1024) return toast('文件超过 20MB，先挑关键部分', 'bad');
-    if (S.sending) return toast('等这一句说完再传', 'bad');
-    if (!(S.ws && S.ws.active)) return toast('先进一个模块，再传文件', 'bad');
-
-    S.wsUploading = true;
-    btn.classList.add('busy');
-    toast('正在读这份文件…');
-    try {
-      const b64 = await new Promise((resolve, reject) => {
-        const r = new FileReader();
-        r.onload = () => resolve(String(r.result).replace(/^data:[^,]*,/, ''));
-        r.onerror = reject;
-        r.readAsDataURL(f);
-      }).catch(() => '');
-      if (!b64) throw new Error('读不到这个文件');
-      const r = await api('/api/upload', { method: 'POST', body: { name: f.name, data: b64 } });
-      S.state = r.state || S.state;
-      syncWs(S.state);
-      S.wsFile = r.file;
-      renderWsChip();
-      if (r.file.ok) {
-        toast(r.file.kind === 'image'
-          ? '图拿在手上：' + ((r.file.meta && r.file.meta.format) || '图片') + '，发出去它就能看'
-          : '读到了《' + r.file.name + '》' + (r.file.chars || 0) + ' 字');
-      } else {
-        toast(r.file.note || '这个文件读不出正文', 'bad');
-      }
-    } catch (e) {
-      toast('上传失败：' + e.message, 'bad');
-    } finally {
-      S.wsUploading = false;
-      btn.classList.remove('busy');
-    }
+    await uploadWsFile(f);
   };
+}
+
+/**
+ * 截图以后 Ctrl+V。
+ *
+ * 以前这条路根本没接：paste 事件没人听，图就停在剪贴板里，
+ * 界面上什么也不会发生——他以为传了，其实什么也没发生。
+ * 只有剪贴板里真有图片时才接管，粘文字照常往输入框里落。
+ */
+function bindPasteImage() {
+  const pickImage = e => {
+    const dt = e.clipboardData;
+    if (!dt) return null;
+    const items = dt.items || [];
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (it && it.kind === 'file' && /^image\//i.test(it.type || '')) {
+        const f = it.getAsFile();
+        if (f) return f;
+      }
+    }
+    // 少数浏览器 items 里拿不到文件，只在 files 里给
+    const files = dt.files || [];
+    for (let i = 0; i < files.length; i++) {
+      if (files[i] && /^image\//i.test(files[i].type || '')) return files[i];
+    }
+    return null;
+  };
+  ['#input', '#wsInput'].forEach(sel => {
+    const el = $(sel);
+    if (!el) return;
+    el.addEventListener('paste', async e => {
+      const f = pickImage(e);
+      if (!f) return;
+      e.preventDefault();
+      const inWs = S.view === 'workshop' && !!(S.ws && S.ws.active);
+      if (inWs) await uploadWsFile(f);
+      else await uploadFile(f);
+    });
+  });
 }
 
 /* -- 对话 -- */
@@ -885,6 +1036,13 @@ function msgEl(m) {
     av.className = 'avatar';
     av.innerHTML = avatarHtml();
     wrap.appendChild(av);
+    // 想了几秒是这一轮的一部分：刷新回来也看得见，不用重新问一遍
+    if (typeof m.thinkMs === 'number' && m.thinkMs >= 0) {
+      const th = document.createElement('div');
+      th.className = 'think done';
+      th.innerHTML = '<span class="tk">思考 ' + secText(m.thinkMs) + '</span>';
+      stack.appendChild(th);
+    }
     if (m.tools && m.tools.length) stack.appendChild(toolTraceEl(m.tools));
     for (const d of (m.docs || [])) stack.appendChild(docCardEl(d));
     if (m.feedback && m.feedback.line) stack.appendChild(feedbackEl(m.feedback));
@@ -1390,6 +1548,36 @@ function feedMsgs() {
     .map(x => x.m);
 }
 
+/**
+ * 一屏画多少条旧话。
+ *
+ * 档案不再有 200 条的上限了（能一直往后接），但几千条一起塞进 DOM、
+ * 每条还要跑一遍 Markdown，首屏会明显发木。所以"存多少"和"一次画多少"分开：
+ * 只画最近的一页，往前的点一下再加一页——加的是已经在本地的旧话，不重新请求。
+ *
+ * 一页从 200 收到 60：真的会往回翻的人，点一下"更早"就是了；而每次刷新页面，
+ * 200 条要跑 200 遍 Markdown，这一下才是"打开要等半天"里最实的那部分。
+ */
+const FEED_PAGE = 60;
+
+// 这次重画是"往上翻"：记住视口离底部多远，画完还回去（别先跳到底再弹回来）
+let feedHold = 0;
+
+/** 顶上那条"更早的 N 条"：点一下把上一页接进来，视线停在原来那段 */
+function earlierBarEl(n) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'feed-earlier';
+  b.innerHTML = '<span>更早的 ' + n + ' 条</span><i>点一下往前翻，都在本地</i>';
+  b.onclick = () => {
+    const feed = $('#feed');
+    feedHold = feed.scrollHeight - feed.scrollTop;
+    S.feedShown += FEED_PAGE;
+    renderFeed(false);
+  };
+  return b;
+}
+
 function renderFeed(animate) {
   const feed = $('#feed');
   feed.classList.toggle('settle', animate === false);
@@ -1397,7 +1585,9 @@ function renderFeed(animate) {
   // 档案里的 + 旁路留下的 + 旁路里的，接着往后排；后两样样式不同
   const msgs = feedMsgs();
   if (!msgs.length) feed.appendChild(greetEl());
-  msgs.forEach(m => feed.appendChild(msgEl(m)));
+  const from = Math.max(0, msgs.length - (S.feedShown || FEED_PAGE));
+  if (from > 0) feed.appendChild(earlierBarEl(from));
+  msgs.slice(from).forEach(m => feed.appendChild(msgEl(m)));
   // 旁路里不摆追问卡、不问"提前多久"：这两样都是把话往档案里引的钩子
   if (!(S.eph && S.eph.on)) {
     // 还没回答的追问，挂在对话末尾
@@ -1417,7 +1607,16 @@ function renderFeed(animate) {
       feed.appendChild(leadAskEl(r));
     }
   });
-  scrollBottom(true, feed);
+  if (feedHold) {
+    // 往早翻的那一次：不跳到底，把刚才记下的距离还回去（关掉平滑，免得当着人面滑一段）
+    const hold = feedHold;
+    feedHold = 0;
+    feed.style.scrollBehavior = 'auto';
+    feed.scrollTop = Math.max(0, feed.scrollHeight - hold);
+    feed.style.scrollBehavior = '';
+  } else {
+    scrollBottom(true, feed);
+  }
 }
 
 function scrollBottom(force, host) {
@@ -1432,24 +1631,109 @@ function scrollBottom(force, host) {
   }
 }
 
-function streamBubble(host) {
+/**
+ * 把某一块内容带进视野。
+ * 用在弹层里展开「其他」之后：面板长在正文下面，屏幕小的时候正好被切在边上，
+ * 点了按钮却只看见半截。等这一帧画完再滚，免得量到的是展开前的尺寸。
+ */
+function reveal(el) {
+  if (!el || el.hidden) return;
+  requestAnimationFrame(() => {
+    if (!el.isConnected) return;
+    try { el.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); }
+    catch (_) { try { el.scrollIntoView(false); } catch (__) { } }
+  });
+}
+
+/**
+ * 工具在跑的时候，思考条上该写什么。
+ * 联网要把搜的词说出来，别让人对着「正在读你这句话」干等——
+ * 这一步花的时间最长，也是最该被看见的一步。
+ */
+function toolStageText(d) {
+  if (!d) return '';
+  const q = String((d.args && (d.args.query || d.args.url)) || '').trim();
+  const cut = q.length > 32 ? q.slice(0, 32) + '…' : q;
+  if (d.name === 'web_search') return cut ? '正在联网搜索 ' + cut : '正在联网搜索';
+  if (d.name === 'web_fetch') return '正在读这个网页';
+  if (d.name === 'file_extract') return '正在读这份文件';
+  if (d.name === 'disk_space' || d.name === 'sys_info' || d.name === 'battery' || d.name === 'processes') return '正在看这台机器';
+  if (d.name === 'open_app' || d.name === 'open_path') return '正在打开';
+  if (d.name === 'clipboard_write') return '正在放进剪贴板';
+  if (d.name === 'office_make') return '正在做文件';
+  return '正在' + (d.label || '动手');
+}
+
+/* 秒数统一一位小数：1.8 秒、12.4 秒——够了，再多一位反而像在报性能指标 */
+function secText(ms) {
+  const n = Math.max(0, ms || 0) / 1000;
+  return (n < 10 ? n.toFixed(1) : String(Math.round(n))) + ' 秒';
+}
+
+/**
+ * 一个正在生成的回答，连同它底下那条"已思考 N 秒 · 正在干什么"。
+ *
+ * 为什么要这条：按下发送到看见第一个字，中间是判要不要动手、可能还要联网、
+ * 再等模型开口——几秒钟里屏幕上只有一只闪的光标，人只会觉得卡死了。
+ * 这条每 100ms 报一次秒数，服务端再用 stage 事件把"这一步在干什么"换上去。
+ * 说完之后不撤掉，留成一句「思考 2.4 秒」——他下次想知道刚才等了多久，还看得见。
+ */
+function streamBubble(host, label) {
   const feed = host || feedHost();
   const wrap = document.createElement('div');
   wrap.className = 'msg sherlot';
   wrap.innerHTML = '<div class="avatar">' + avatarHtml() + '</div>'
-    + '<div class="stack"><div class="bubble is-typing"><p></p></div></div>';
+    + '<div class="stack"><div class="bubble is-typing"><p></p></div>'
+    + '<div class="think"><i class="think-dot"></i><span class="tk">' + esc(label || '正在读你这句话…') + '</span><span class="tm">0.0s</span></div>'
+    + '</div>';
   feed.appendChild(wrap);
   const bubble = wrap.querySelector('.bubble');
-  let raw = '', raf = null;
+  const think = wrap.querySelector('.think');
+  const tk = think.querySelector('.tk');
+  const tm = think.querySelector('.tm');
+  let raw = '', raf = null, wrote = false, stopped = null;
+  const clock = (window.performance && performance.now) ? () => performance.now() : () => Date.now();
+  const t0 = clock();
+  const timer = setInterval(() => {
+    if (stopped != null) return;
+    tm.textContent = ((clock() - t0) / 1000).toFixed(1) + 's';
+  }, 100);
+  const stop = () => {
+    if (stopped == null) { clearInterval(timer); stopped = Math.round(clock() - t0); }
+    return stopped;
+  };
   return {
     el: wrap,
     get text() { return raw; },
+    /** 服务端说这一步在干什么：只换文案，不动计时 */
+    stage(text) {
+      if (stopped != null || !text || tk.textContent === text) return;
+      tk.textContent = text;
+    },
     push(d) {
+      // 出字了就别再报"正在想"——这时候该说"正在写"
+      if (!wrote) { wrote = true; if (stopped == null) tk.textContent = '正在写'; }
       raw += d;
       if (raf) return;
       raf = requestAnimationFrame(() => { raf = null; bubble.innerHTML = md(raw); scrollBottom(false, feed); });
     },
-    finalize(t) { bubble.classList.remove('is-typing'); bubble.innerHTML = md(t || raw); }
+    /** 收工：正文定型，计时停下，这条从"闪着的进行中"变成一行静态的"思考 N 秒" */
+    finalize(t, ms) {
+      bubble.classList.remove('is-typing');
+      bubble.innerHTML = md(t || raw);
+      const took = (typeof ms === 'number' && ms > 0) ? ms : stop();
+      clearInterval(timer);
+      stopped = took;
+      think.className = 'think done';
+      think.innerHTML = '<span class="tk">思考 ' + secText(took) + '</span>';
+    },
+    /** 没出正文（断线/报错）：把计时停掉，别让一个计时器一直挂着 */
+    abort(text) {
+      stop();
+      clearInterval(timer);
+      think.className = 'think bad';
+      think.innerHTML = '<span class="tk">' + (text || '没接上') + '</span>';
+    }
   };
 }
 
@@ -2091,13 +2375,17 @@ function renderCalDay() {
           ? '<span class="cd-time is-v">全天</span>'
           : '<span class="cd-time">' + String(new Date(r.dueAt).getHours()).padStart(2, '0')
             + ':' + String(new Date(r.dueAt).getMinutes()).padStart(2, '0') + '</span>');
-      return '<button type="button" class="cd-item" data-rmd="' + r.id + '" style="' + catStyle(catOf(r)) + '">'
+      return '<div class="cd-row" style="' + catStyle(catOf(r)) + '">'
+        + '<button type="button" class="cd-item" data-rmd="' + r.id + '">'
         + t + '<span class="cd-t">' + esc(r.title) + '</span>'
         + catTag(r, 'cd-cat')
         + (r.vague ? '<span class="cd-tag">待定 · 不响</span>' : '')
         + (r.allDay ? '<span class="cd-tag">截止 · ' + esc(r.deadline || '期限') + '</span>' : '')
         + (span ? '<span class="cd-tag is-span">第 ' + idx + '/' + spanDaysOf(r) + ' 天</span>' : '')
-        + '</button>';
+        + '</button>'
+        // 日历上直接改：点这一下就摊开改名 / 提前延后，不用绕到记事簿
+        + '<button type="button" class="cd-edit" data-edit="' + r.id + '" title="改期 / 改名">✎</button>'
+        + '</div>';
     }).join('') + '</div>'
     + (marks.spans.length
       ? '<p class="cd-hint">带「第 N 天」的那条是一段连着的事：'
@@ -2112,6 +2400,13 @@ function renderCalDay() {
     el.onclick = () => {
       const r = (S.state.reminders || []).find(x => x.id === el.dataset.rmd);
       if (r) previewReminder(r);
+    };
+  });
+  $$('.cd-edit', box).forEach(el => {
+    el.onclick = e => {
+      e.stopPropagation();
+      const r = (S.state.reminders || []).find(x => x.id === el.dataset.edit);
+      if (r) editReminder(r);
     };
   });
 }
@@ -2174,6 +2469,8 @@ function renderNotes() {
       + '</div></div>'
       + '<div class="note-acts">'
       + (r.vague ? '<button data-act="when">定时间</button>' : (r.payload ? '<button data-act="view">看交付物</button>' : ''))
+      // 改名 / 改期：日历上点一下就改，不用再去聊天里说一句
+      + '<button data-act="edit">改期 / 改名</button>'
       + '<button data-act="done">' + (r.done ? '恢复' : '完成') + '</button>'
       + '<button data-act="del" class="del">删除</button>'
       + '</div>' + menu + '</div>';
@@ -2186,6 +2483,7 @@ function renderNotes() {
       b.onclick = async () => {
         const act = b.dataset.act;
         if (act === 'view') return previewReminder(r);
+        if (act === 'edit') return editReminder(r);
         // 换类别：点标签先摊开一排颜色，再点其中一色落定
         if (act === 'cat') {
           S.catPick = (S.catPick === id) ? null : id;
@@ -2616,8 +2914,12 @@ function handleEvent(ev, s) {
     case 'delta':
       s.push(d.text || '');
       break;
+    /* 服务端说这一步在干什么（判要不要动手 / 联网 / 组织说法 / 归档） */
+    case 'stage':
+      s.stage(d.text || '');
+      break;
     case 'message':
-      s.finalize((d.message && d.message.content) || '');
+      s.finalize((d.message && d.message.content) || '', d.message && d.message.thinkMs);
       if (d.message) {
         s.el.dataset.msgId = d.message.id;
         if (d.message.fileId) { /* 附件已经在发送时显示过 */ }
@@ -2696,6 +2998,8 @@ function handleEvent(ev, s) {
       let box = $('.trace', stack);
       if (!box) { box = document.createElement('div'); box.className = 'trace'; stack.appendChild(box); }
       if (d.phase === 'run') {
+        // 思考条跟着换成"正在联网搜索 xx"：这一步的秒数也算给他看
+        s.stage(toolStageText(d));
         const line = document.createElement('div');
         line.className = 'tr live';
         line.dataset.tool = d.name;
@@ -2770,6 +3074,17 @@ function handleEvent(ev, s) {
         markProbeAnswered(d.probe);
       }
       break;
+    case 'probe_skipped':
+      /*
+       * 这一问他不接（连着两次都在说别的事）：卡片当场收起来。
+       * 状态在服务端已经改成 skipped，这里只把屏上那一张拿走——
+       * 不然它还挂在对话末尾，像一句永远等不到的回答。
+       */
+      if (d.probeId) {
+        S.state.probes = (S.state.probes || []).filter(p => p.id !== d.probeId);
+        $$('.probe-card[data-probe-id="' + d.probeId + '"]').forEach(el => el.remove());
+      }
+      break;
     case 'clue':
       if (d.clue) {
         S.clueMap.set(d.clue.id, d.clue);
@@ -2826,12 +3141,15 @@ function handleEvent(ev, s) {
       $('#verdict').textContent = d.summary || $('#verdict').textContent;
       $('#mood').innerHTML = d.mood ? '<span>' + esc(d.mood) + '</span>' : '';
       break;
-    case 'reminder': {
+    case 'reminder':
+    case 'reminder_update': {
       const rem = d.reminder;
-      if (!rem) break;
+      if (!rem?.id) break;
       const list = S.state.reminders || [];
       const exists = list.some(r => r.id === rem.id);
-      // 同一条日程只该占一张卡：服务端偶尔会先发 reminder 再发 reminder_update
+      const registered = d.registered === true;
+      // 只有正式提交事件能新增日程；交付物刷新只更新已经存在的记录。
+      if (!registered && (ev.event !== 'reminder_update' || !exists)) break;
       S.state.reminders = exists
         ? list.map(r => (r.id === rem.id ? rem : r))
         : list.concat([rem]);
@@ -2840,9 +3158,11 @@ function handleEvent(ev, s) {
       renderNextNote();
       renderBadges();
       if (S.view === 'notes') renderNotes();
-      toast(rem.vague
-        ? '已记进日历：' + remWhenText(rem) + ' · ' + rem.title + '（还没定几点，不响铃）'
-        : '已登记：' + fmtTime(rem.dueAt) + ' · ' + rem.title);
+      if (registered && !exists) {
+        toast(rem.vague
+          ? '已记进日历：' + remWhenText(rem) + ' · ' + rem.title + '（还没定几点，不响铃）'
+          : '已登记：' + remWhenText(rem) + ' · ' + rem.title);
+      }
       break;
     }
     case 'reminder_remove': {
@@ -2854,22 +3174,6 @@ function handleEvent(ev, s) {
       if (card) card.remove();
       const ask = document.querySelector('.lead-ask[data-lead-rem="' + id + '"]');
       if (ask) ask.remove();
-      renderNextNote();
-      renderBadges();
-      if (S.view === 'notes') renderNotes();
-      break;
-    }
-    case 'reminder_update': {
-      const rem = d.reminder;
-      if (!rem) break;
-      const list = S.state.reminders || [];
-      if (!list.some(r => r.id === rem.id)) {
-        S.state.reminders = list.concat([rem]);
-        appendReminderCard(rem);
-      } else {
-        S.state.reminders = list.map(r => (r.id === rem.id ? rem : r));
-        replaceReminderCard(rem);
-      }
       renderNextNote();
       renderBadges();
       if (S.view === 'notes') renderNotes();
@@ -2898,6 +3202,8 @@ function handleEvent(ev, s) {
       S.clueMap = new Map((S.state.clues || []).map(c => [c.id, c]));
       renderBadges();
       renderRail();
+      // 完成快照是服务端的最终状态；日历已打开时也同步，不等下次切页。
+      if (S.view === 'notes') renderNotes();
       // 工坊里这一轮的话已经落进模块，卡片上的"已有几句"要跟着变
       if (S.ws && S.ws.active) renderWsCards();
       // 人在主对话：工坊不该还"开着"。上一轮残留的模块顺手收掉（服务端一起清）
@@ -2905,6 +3211,44 @@ function handleEvent(ev, s) {
       patchChips();
       break;
   }
+}
+
+/* ────────────────────────────────────────────────────────────────
+ * 收工之后的回传
+ *
+ * 这一轮的 HTTP 一收，输入框就放开——他不用等"推理台"把词拆完才能说下一句。
+ * 拆词、落线索、推理台这些收尾的活从这条常驻连接慢慢回来，页面自己长出来。
+ *
+ * 只收"这一轮结束之后才会产生"的那几种。正文那条流已经发过的不在这儿重发，
+ * 所以两边不会打架，也不会把同一张卡画两遍。
+ * ──────────────────────────────────────────────────────────────── */
+let liveFeed = null;
+const LIVE_EVENTS = ['reasoning', 'reasoning_done', 'clue', 'clue_remove', 'probe', 'probe_answered', 'probe_skipped', 'user_clues', 'insight', 'feedback', 'mood'];
+
+/** 后台事件没有"当前气泡"：给它一个空壳，别让 handleEvent 因为 s.el 崩掉 */
+function liveShell(d) {
+  const el = () => (d && d.messageId
+    ? document.querySelector('.msg[data-msg-id="' + d.messageId + '"] .bubble')
+    : null);
+  return {
+    get el() { return el(); },
+    push() { }, stage() { }, abort() { }, finalize() { }, next() { },
+    get cur() { return { el: el(), push() { }, stage() { }, abort() { }, finalize() { } }; }
+  };
+}
+
+function openLive() {
+  if (liveFeed || typeof EventSource === 'undefined') return;
+  try { liveFeed = new EventSource('/api/live'); } catch (_) { liveFeed = null; return; }
+  for (const name of LIVE_EVENTS) {
+    liveFeed.addEventListener(name, e => {
+      let d;
+      try { d = JSON.parse(e.data); } catch (_) { return; }
+      try { handleEvent({ event: name, data: d }, liveShell(d)); } catch (_) { }
+    });
+  }
+  // 断了由浏览器自己重连（默认就有）；这里不弹提示，也不打断他说话
+  liveFeed.onerror = () => { };
 }
 
 async function pump(body, onEvent) {
@@ -2970,16 +3314,29 @@ async function send(text, where) {
     if (stack) stack.insertBefore(fileChipEl(file), ub.querySelector('.bubble'));
   }
   const s0 = streamBubble(feed);
+  /*
+   * 发完先落到底：他的气泡和下面那条"正在想"的占位一出现，视线就该跟过去。
+   * 以前只在"离底部不到 220px"时才自动滚，可他发消息时常常正停在中间翻旧话，
+   * 于是新气泡落在屏幕外，必须自己拨一下滚轮才看得见回答。
+   * 这里是他自己按的发送，强制跟到底不算打扰。
+   */
+  scrollBottom(true, feed);
   // 复核没过会另起一条回答：用一个"当前气泡"的壳，让 delta 自然换到新气泡上
   const s = {
     cur: s0,
     // 服务端会给这一轮的用户消息一个 id；情绪条回来时要靠它找到气泡
     userEl: ub,
+    // 收没收工：断线时靠它决定要不要把计时停掉（不然那个 setInterval 一直挂着）
+    done: false,
     get el() { return this.cur.el; },
     push(t) { this.cur.push(t); },
-    finalize(t) { this.cur.finalize(t); },
+    stage(t) { if (this.cur.stage) this.cur.stage(t); },
+    abort(t) { if (this.cur.abort) this.cur.abort(t); this.done = true; },
+    finalize(t, ms) { this.cur.finalize(t, ms); this.done = true; },
     next() {
-      this.cur = streamBubble(feed);
+      // 换到新气泡：计时重新算，断线时也要能把这一条的表停掉
+      this.done = false;
+      this.cur = streamBubble(feed, '再核一遍，马上就好');
       if (S.eph && S.eph.on) this.cur.el.classList.add('eph');
       return this.cur;
     }
@@ -3010,6 +3367,8 @@ async function send(text, where) {
     s.finalize('（信号断了。再说一次？）');
     toast('连接失败：' + e.message, 'bad');
   } finally {
+    // 一条消息都没收到（比如直接 500）：计时条停在"没接上"，别一直往前跑
+    if (!s.done) s.abort('没接上');
     S.sending = false;
     S.chatInWs = null;
     // 只清这一轮用过的那一份，别把另一处的附件顺手抹掉
@@ -3084,6 +3443,190 @@ function openLayer(html) {
   return close;
 }
 
+/* ───────────── 弹窗里的「其他」：延后 / 删除 ───────────── */
+
+/**
+ * 「其他」面板的 HTML。到点弹窗和预览窗共用这一份，所以两处的时间读法、
+ * 删除的说法永远一致，不会一个改了、另一个还是老样子。
+ * k 是这一层的 id 前缀（到点弹窗用 fire，预览窗用 pv）。
+ */
+function otherPanelHtml(k, note) {
+  // 往后挪多少：按这条日程自己的时间算，不是按"现在"。见服务端 /shift。
+  const steps = [[15, '15 分钟'], [30, '30 分钟'], [60, '1 小时'], [180, '3 小时'], [1440, '1 天']];
+  const quick = ['明天上午九点', '明天下午三点', '下周一上午十点'];
+  return '<div class="f-more" id="' + k + 'More" hidden>'
+    + '<div class="fo-opts">'
+    + '<button type="button" class="fo-opt" data-more="later"><b>延后</b><span>换个时间，这条日程本身跟着改</span></button>'
+    + '<button type="button" class="fo-opt" data-more="drop"><b>删除</b><span>记事簿和日历上一起拿掉</span></button>'
+    + '</div>'
+    + '<div class="fo-form" id="' + k + 'LaterBox" hidden>'
+    + '<label class="fo-label">往后挪多少（按这条原来的时间算）</label>'
+    + '<div class="fo-quick fo-shift">'
+    + steps.map(([m, label]) => '<button type="button" data-shift="' + m + '">延后 ' + label + '</button>').join('')
+    + '</div>'
+    + '<label class="fo-label" style="margin-top:13px" for="' + k + 'Time">或者直接说个时间</label>'
+    + '<input class="fo-input" id="' + k + 'Time" type="text" maxlength="40" autocomplete="off" placeholder="明天上午十点 / 12月6号 9:00">'
+    + '<div class="fo-quick">'
+    + quick.map(t => '<button type="button" data-q="' + t + '" title="点一下就直接改到这儿">' + t + '</button>').join('')
+    + '</div>'
+    + '<p class="fo-tip">上面那一排按这条自己的时间往后推（明晚八点 → 延后一小时就是九点）；下面这一排是直接改到某个时刻。</p>'
+    + '<p class="fo-err" id="' + k + 'Err" role="alert"></p>'
+    + '<div class="fo-foot"><button type="button" class="btn solid" id="' + k + 'Go">改到这儿</button></div>'
+    + '</div>'
+    + '<div class="fo-form" id="' + k + 'DropBox" hidden>'
+    + '<p class="fo-warn">删掉之后这条就没了，日历上那一格也会一起消失，没有回收站。</p>'
+    + '<div class="fo-foot"><button type="button" class="btn solid danger" id="' + k + 'Del">确认删除</button></div>'
+    + '</div>'
+    + (note ? '<p class="fo-note">' + note + '</p>' : '')
+    + '</div>';
+}
+
+/**
+ * 把「其他」接上。
+ *
+ * 三条纪律：
+ *   1. 时间由他说，别替他猜一个；
+ *   2. 快捷片点一下就直接改，不再要求他再去按一次按钮——
+ *      以前那版只把字填进输入框，看着像改好了，一关弹窗日程一动没动；
+ *   3. 删除要再点一次确认，删完不进回收站。
+ */
+function mountOther(k, rem, close) {
+  const layer = $('#fireLayer');
+  const box = $('#' + k + 'More', layer);
+  const btn = $('#' + k + 'Other', layer);
+  if (!box || !btn) return;
+  const q = s => $('#' + k + s, layer);
+  const say = t => { const e = q('Err'); if (e) e.textContent = t || ''; };
+  let busy = false;
+
+  btn.onclick = () => {
+    const open = !!box.hidden;
+    box.hidden = !open;
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    btn.classList.toggle('on', open);
+    if (!open) return;
+    q('LaterBox').hidden = true;
+    q('DropBox').hidden = true;
+    $$('.fo-opt', box).forEach(x => x.classList.remove('on'));
+    const i = q('Time');
+    if (i) i.value = '';
+    say('');
+    /*
+     * 展开之后把这一块带进视野：它长在正文和"提前多久"下面，
+     * 小窗口里就落在屏幕外——他点了「其他」却什么也看不见，还得自己拨下去。
+     * 滚到"两个选项刚好看全"的位置。
+     */
+    reveal(box);
+  };
+
+  $$('.fo-opt', box).forEach(b => {
+    b.onclick = () => {
+      const mode = b.dataset.more;
+      $$('.fo-opt', box).forEach(x => x.classList.toggle('on', x === b));
+      q('LaterBox').hidden = mode !== 'later';
+      q('DropBox').hidden = mode !== 'drop';
+      say('');
+      // 选了延后/删除，具体那一格跟着滚进来（它在选项下面）
+      reveal(mode === 'later' ? q('LaterBox') : q('DropBox'));
+      if (mode === 'later') setTimeout(() => { const i = q('Time'); if (i) i.focus(); }, 30);
+    };
+  });
+
+  const submit = async text => {
+    if (busy) return;
+    const i = q('Time');
+    const t = String(text == null ? (i ? i.value : '') : text).trim();
+    if (!t) { say('先说个时间，比如「半小时后」'); if (i) i.focus(); return; }
+    busy = true;
+    const go = q('Go');
+    const was = go.textContent;
+    go.disabled = true;
+    go.textContent = '正在改…';
+    say('');
+    try {
+      const r = await api('/api/reminders/' + rem.id + '/postpone', { method: 'POST', body: { text: t } });
+      S.state = await api('/api/state');
+      // 这条已经不再"提醒过了"，改到的新时刻还得能再响一次
+      S.fired.delete(rem.id);
+      close();
+      renderAll();
+      toast('改到 ' + ((r && r.when) || fmtTime((r && r.reminder && r.reminder.dueAt) || '')) + '，到点会响');
+    } catch (e) {
+      say((e && e.message) || '没改成，换个说法试试');
+    } finally {
+      busy = false;
+      go.disabled = false;
+      go.textContent = was || '改到这儿';
+    }
+  };
+
+  // 快捷片：点一下就等于"改到这儿"，不用再去够鼠标找按钮
+  $$('.fo-quick [data-q]', box).forEach(b => {
+    b.onclick = () => {
+      const i = q('Time');
+      if (i) i.value = b.dataset.q;
+      submit(b.dataset.q);
+    };
+  });
+
+  /*
+   * 「延后 30 分钟」这一排：按这条日程自己的时间往后推。
+   * 以前这里的片子写的是"半小时后"，读起来像"延后半小时"，落到哪儿却取决于现在——
+   * 明晚八点的事点一下"半小时后"，就变成了今天此刻加半小时。现在走 /shift，
+   * 加减的是 dueAt 本身。
+   */
+  $$('.fo-shift [data-shift]', box).forEach(b => {
+    b.onclick = async () => {
+      if (busy) return;
+      busy = true;
+      $$('.fo-shift button', box).forEach(x => { x.disabled = true; });
+      say('');
+      try {
+        const r = await api('/api/reminders/' + rem.id + '/shift', {
+          method: 'POST', body: { minutes: Number(b.dataset.shift) }
+        });
+        S.state = await api('/api/state');
+        S.fired.delete(rem.id);
+        close();
+        renderAll();
+        toast('改到 ' + ((r && r.when) || remWhenText((r && r.reminder) || {})) + '，到点会响');
+      } catch (e) {
+        say((e && e.message) || '没改成，换个时间试试');
+        $$('.fo-shift button', box).forEach(x => { x.disabled = false; });
+      } finally {
+        busy = false;
+      }
+    };
+  });
+
+  q('Go').onclick = () => submit(null);
+  q('Time').onkeydown = e => {
+    if (e.key === 'Enter') { e.preventDefault(); submit(null); }
+  };
+
+  q('Del').onclick = async () => {
+    const del = q('Del');
+    if (busy) return;
+    busy = true;
+    del.disabled = true;
+    del.textContent = '正在删…';
+    try {
+      await api('/api/reminders/' + rem.id, { method: 'DELETE' });
+      S.state = await api('/api/state');
+      S.fired.delete(rem.id);
+      close();
+      renderAll();
+      toast('删掉了：' + rem.title);
+    } catch (e) {
+      say((e && e.message) || '没删掉');
+      del.disabled = false;
+      del.textContent = '确认删除';
+    } finally {
+      busy = false;
+    }
+  };
+}
+
 /**
  * 点开日程只是"看看"：不响铃、不发系统通知、不标记已提醒。
  * 看完 × / 知道了 / Esc / 点空白，随便哪种都能直接退出。
@@ -3103,10 +3646,13 @@ function previewReminder(rem) {
       + '我就把这一格收掉，换成带提醒的那条——在那之前它不打扰你。</p>'
       + '</div>'
       + '<div class="f-acts"><span class="f-hint">这只是看看，不会响，也不算你用掉了什么。</span>'
+      + '<button class="btn ghost" id="pvEdit" type="button">改期 / 改名</button>'
       + '<button class="btn solid" data-x="1">知道了</button></div>'
       + '</div>'
     );
     $$('[data-x]', $('#fireLayer')).forEach(b => { b.onclick = close; });
+    const pvEdit = $('#pvEdit');
+    if (pvEdit) pvEdit.onclick = () => { close(); editReminder(fresh); };
     return;
   }
   const at = notifyAt(fresh);
@@ -3129,12 +3675,19 @@ function previewReminder(rem) {
     + '<div class="f-lead"><span class="fl-k">提前多久提醒你</span><span class="fl-opts">'
     + leadOptionsOf(fresh.dueAt).map(m => '<button class="fl-opt' + (Number(fresh.leadMinutes) === m ? ' on' : '') + '" data-m="' + m + '">' + esc(leadText(m)) + '</button>').join('')
     + '</span></div>'
+    + otherPanelHtml('pv')
     + '</div>'
-    + '<div class="f-acts"><span class="f-hint">只是看看，不会响，也不算你用掉了这次提醒。</span>'
+    + '<div class="f-acts">'
+    + '<button class="btn ghost" id="pvOther" type="button" aria-expanded="false">其他</button>'
+    + '<button class="btn ghost" id="pvEdit" type="button">改期 / 改名</button>'
+    + '<span class="f-hint">只是看看，不会响，也不算你用掉了这次提醒。</span>'
     + '<button class="btn solid" data-x="1" id="pvOk">知道了</button></div>'
     + '</div>'
   );
+  mountOther('pv', fresh, close);
   $$('[data-x]', $('#fireLayer')).forEach(b => { b.onclick = close; });
+  const pvEdit2 = $('#pvEdit');
+  if (pvEdit2) pvEdit2.onclick = () => { close(); editReminder(fresh); };
   $$('.fl-opt', $('#fireLayer')).forEach(b => {
     b.onclick = async () => {
       $$('.fl-opt', $('#fireLayer')).forEach(x => { x.disabled = true; });
@@ -3151,6 +3704,151 @@ function previewReminder(rem) {
   });
 }
 
+/* ───────────── 日历 / 记事簿上的「改这条」：改名 + 提前/延后 ───────────── */
+
+/**
+ * 一条日程的编辑卡：名字随便改，时间按"这条自己的时间"挪。
+ *
+ * 为什么要单独做个口子，而不是让人去聊天里说一句：
+ *   说一句"延后一小时"落到哪儿，得靠语言解析；日历上点一下"延后 1 小时"
+ *   是确定的——20:00 + 1 小时 = 21:00，不经过"现在"，也就不会再出现
+ *   "改完之后跑到当前时间点"这种事（服务端 /shift 就是这个语义）。
+ *
+ * 名字是"在他的原文上改"：输入框里就是现在这个名字，删几个字、添几个字都行，
+ * 不用整条重打一遍。
+ */
+function editReminder(rem) {
+  const pick = () => (S.state.reminders || []).find(r => r.id === rem.id);
+  let cur = pick() || rem;
+  let dir = 1;
+  let busy = false;
+
+  const head = () => remWhenText(cur)
+    + (cur.leadMinutes == null ? '' : ' · ' + leadText(cur.leadMinutes));
+  // 只占着整天 / 只到某个期限的，按天挪才说得通；定死了钟点的才有小时、分钟
+  const chipsOf = c => (c.vague || c.allDay
+    ? [[1440, '1 天'], [2 * 1440, '2 天'], [3 * 1440, '3 天'], [7 * 1440, '7 天']]
+    : [[15, '15 分钟'], [30, '30 分钟'], [60, '1 小时'], [180, '3 小时'], [1440, '1 天']]);
+
+  const close = openLayer(
+    '<div class="fire edit-rem">'
+    + '<button class="fire-x" data-x="1" title="关闭">×</button>'
+    + '<div class="fire-body">'
+    + '<div class="f-top"><i class="hollow"></i>' + catTag(cur) + '<span id="edHead">' + esc(head()) + '</span></div>'
+    + '<h1>改这条日程</h1>'
+    + '<div class="ed-block">'
+    + '<label class="fo-label" for="edTitle">名称（在原名上改就行）</label>'
+    + '<input class="fo-input" id="edTitle" type="text" maxlength="40" autocomplete="off" value="' + esc(cur.title) + '">'
+    + '</div>'
+    + '<div class="ed-block">'
+    + '<label class="fo-label">改期（按这条自己的时间挪）</label>'
+    + '<div class="ed-dir">'
+    + '<button type="button" data-dir="1" class="on">延后</button>'
+    + '<button type="button" data-dir="-1">提前</button>'
+    + '</div>'
+    + '<div class="fo-quick ed-chips" id="edChips">'
+    + chipsOf(cur).map(([m, label]) => '<button type="button" data-shift="' + m + '">' + label + '</button>').join('')
+    + '</div>'
+    + '<p class="fo-tip">点一下就直接挪这么多；挪完这里的时间会跟着变，日历上也一起变。</p>'
+    + '</div>'
+    + '<div class="ed-block">'
+    + '<label class="fo-label" for="edWhen">或者直接说个时间</label>'
+    + '<input class="fo-input" id="edWhen" type="text" maxlength="40" autocomplete="off" placeholder="明天上午十点 / 12月8号 9:00">'
+    + '</div>'
+    + '<p class="fo-err" id="edErr" role="alert"></p>'
+    + '</div>'
+    + '<div class="f-acts">'
+    + '<span class="f-hint">改完立刻生效，不用再点保存那一步才落库。</span>'
+    + '<button class="btn ghost" data-x="1">取消</button>'
+    + '<button class="btn solid" id="edSave">保存</button>'
+    + '</div>'
+    + '</div>'
+  );
+  $$('[data-x]', $('#fireLayer')).forEach(b => { b.onclick = close; });
+
+  const layer = $('#fireLayer');
+  const q = s => $('#' + s, layer);
+  const say = t => { const e = q('edErr'); if (e) e.textContent = t || ''; };
+  const saveBtn = q('edSave');
+
+  const paint = () => {
+    const h = q('edHead');
+    if (h) h.textContent = head();
+    const box = q('edChips');
+    if (box) {
+      // 占位的（没定几点）只能按天挪；定死了的才有小时、分钟
+      const want = chipsOf(cur).map(x => x[0]).join(',');
+      if (box.dataset.v !== want) {
+        box.dataset.v = want;
+        box.innerHTML = chipsOf(cur).map(([m, label]) =>
+          '<button type="button" data-shift="' + m + '">' + label + '</button>').join('');
+        bindChips();
+      }
+    }
+  };
+
+  const after = async () => {
+    S.state = await api('/api/state');
+    S.fired.delete(rem.id);
+    cur = pick() || cur;
+    renderAll();
+    paint();
+  };
+
+  const guard = async (fn, failText) => {
+    if (busy) return;
+    busy = true;
+    if (saveBtn) saveBtn.disabled = true;
+    say('');
+    try {
+      await fn();
+    } catch (e) {
+      say((e && e.message) || failText);
+    } finally {
+      busy = false;
+      if (saveBtn) saveBtn.disabled = false;
+    }
+  };
+
+  function bindChips() {
+    $$('[data-shift]', layer).forEach(b => {
+      b.onclick = () => guard(async () => {
+        const mins = Number(b.dataset.shift) * dir;
+        await api('/api/reminders/' + rem.id + '/shift', { method: 'POST', body: { minutes: mins } });
+        await after();
+        toast('改到 ' + remWhenText(cur) + ' 了');
+      }, '没改成');
+    });
+  }
+
+  $$('[data-dir]', layer).forEach(b => {
+    b.onclick = () => {
+      dir = Number(b.dataset.dir) || 1;
+      $$('[data-dir]', layer).forEach(x => x.classList.toggle('on', x === b));
+    };
+  });
+  bindChips();
+
+  saveBtn.onclick = () => guard(async () => {
+    const title = String(q('edTitle').value || '').trim();
+    const when = String(q('edWhen').value || '').trim();
+    if (!title) { say('名字不能空着'); return; }
+    if (title === cur.title && !when) { close(); return; }
+    if (title !== cur.title) {
+      await api('/api/reminders/' + rem.id, { method: 'POST', body: { title } });
+    }
+    if (when) {
+      await api('/api/reminders/' + rem.id + '/postpone', { method: 'POST', body: { text: when } });
+    }
+    await after();
+    close();
+    toast('改好了：' + (cur.title || title));
+  }, '没改成');
+
+  q('edTitle').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); saveBtn.click(); } };
+  q('edWhen').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); saveBtn.click(); } };
+}
+
 function showFire(rem, attempt) {
   const p = rem.payload;
   const at = notifyAt(rem);
@@ -3163,11 +3861,15 @@ function showFire(rem, attempt) {
     + '<h1>' + esc(rem.title) + '</h1>'
     + (isSpanRem(rem) ? '<div class="f-when">这一段 <b>' + esc(remWhenText(rem)) + '</b> · 整段都算在内，中途不逐天吵</div>' : '')
     + deliverBody(p)
+    + otherPanelHtml('fire', '只想晚十分钟再听一遍、又不想动日程的，用下面那个「十分钟后再提」。')
     + '</div>'
-    + '<div class="f-acts"><button class="btn solid" id="fireOk">收到，这就去</button>'
+    + '<div class="f-acts">'
+    + '<button class="btn ghost" id="fireOther" type="button" aria-expanded="false">其他</button>'
+    + '<button class="btn solid" id="fireOk">收到，这就去</button>'
     + '<button class="btn ghost" id="fireLater">十分钟后再提我</button></div>'
     + '</div>');
   $$('[data-x]', $('#fireLayer')).forEach(b => { b.onclick = close; });
+  mountOther('fire', rem, close);
 
   $('#fireOk').onclick = async () => {
     close();
@@ -3194,6 +3896,9 @@ function showFire(rem, attempt) {
       try {
         // 用户已经把这层关掉了，就别再自己弹回来
         if ($('#fireLayer').hidden) return;
+        // 他正展开「其他」在说时间：这一轮不重画，别把输入吃掉一半
+        const more = $('#fireMore');
+        if (more && !more.hidden) return;
         const st = await api('/api/state');
         const fresh = (st.reminders || []).find(x => x.id === rem.id);
         if (fresh && fresh.payload) { S.state = st; showFire(fresh, 4); }
@@ -3313,6 +4018,15 @@ function openSettings() {
     + '<div class="tip">不填也能说话：Edge / Chrome 自带语音识别，边说边出字。'
     + '填了才有"录音转文字"这条后路——浏览器识别连不上它的语音服务时，录音会直接交给这里，不用你重说一遍。'
     + '只支持 OpenAI 形状的 <code>/audio/transcriptions</code>（whisper-1、硅基流动、Groq、通义等）。</div></div>'
+    + '<div class="field"><label>看图模型（可选）</label>'
+    + '<div class="tip" id="cfgVisionNote" style="margin:-2px 0 7px">' + esc((cfg.vision && cfg.vision.text) || '') + '</div>'
+    + '<input id="cfgVisionBase" value="' + esc((cfg.vision && cfg.vision.baseUrl) || '') + '" placeholder="https://open.bigmodel.cn/api/paas/v4（留空＝借上面的地址）">'
+    + '<input id="cfgVisionModel" value="' + esc((cfg.vision && cfg.vision.model) || '') + '" placeholder="glm-4v-flash / qwen-vl-plus / gpt-4o" style="margin-top:6px">'
+    + '<input id="cfgVisionKey" type="password" style="margin-top:6px" placeholder="'
+    + ((cfg.vision && cfg.vision.keySet) ? esc(cfg.vision.keyMasked) + '（留空则不修改）' : 'sk-…（留空＝借上面的 Key）') + '">'
+    + '<div class="tip">主模型看不见图时（deepseek 全系都不看图），先把图交给这个模型转成文字，再交给主模型回答。'
+    + '模型名必填；地址和 Key 留空就借上面那条连接。<br>'
+    + '也可以干脆把上面的模型换成能看图的（glm-4v-flash、qwen-vl-plus、gpt-4o），那样图是原样发过去的，读得最准。</div></div>'
     + '<div class="field"><label>本机 Office</label><div class="office-row" id="cfgOffice">正在查…</div>'
     + '<div class="tip">文件是原生 OOXML 直接生成的，装没装 Office 都能做出来。'
     + '打开时：Windows 交给 Word / Excel / PowerPoint，macOS 与 Linux 交给系统默认程序。'
@@ -3384,7 +4098,9 @@ function openSettings() {
     api('/api/backup/info' + q).then(r => {
       const kb = Math.max(1, Math.round(r.bytes / 1024));
       bkNote.textContent = r.files + ' 个文件 · 打包前 ' + kb + ' KB · '
-        + r.counts.clues + ' 条线索 / ' + r.counts.messages + ' 条消息 / ' + r.counts.reminders + ' 条日程'
+        + r.counts.clues + ' 条线索'
+        + (r.counts.cluesAll > r.counts.clues ? '（另 ' + (r.counts.cluesAll - r.counts.clues) + ' 条已改口）' : '')
+        + ' / ' + r.counts.messages + ' 条消息 / ' + r.counts.reminders + ' 条日程'
         + ((r.skipped || []).length ? '（另有 ' + r.skipped.length + ' 项没带）' : '');
     }).catch(e => { bkNote.textContent = '数不出来：' + e.message; });
   };
@@ -3451,10 +4167,17 @@ function openSettings() {
       model: $('#cfgModel').value.trim(),
       searchProvider: $('#cfgSearch').value,
       asrBaseUrl: $('#cfgAsrBase').value.trim(),
-      asrModel: $('#cfgAsrModel').value.trim()
+      asrModel: $('#cfgAsrModel').value.trim(),
+      // 看图模型：只传"填了什么"，Key 留空＝不改
+      vision: {
+        baseUrl: ($('#cfgVisionBase') ? $('#cfgVisionBase').value.trim() : ''),
+        model: ($('#cfgVisionModel') ? $('#cfgVisionModel').value.trim() : '')
+      }
     };
     const k = $('#cfgKey').value.trim();
     if (k) body.apiKey = k;
+    const vk = ($('#cfgVisionKey') ? $('#cfgVisionKey').value.trim() : '');
+    if (vk) body.vision.key = vk;
     const sk = $('#cfgSearchKey').value.trim();
     if (sk) body.searchKey = sk;
     const ak = $('#cfgAsrKey').value.trim();
@@ -3465,6 +4188,8 @@ function openSettings() {
     renderBadges();
     const note = $('#cfgAsrNote');
     if (note) note.textContent = (st.config && st.config.asrNote) || '';
+    const vnote = $('#cfgVisionNote');
+    if (vnote) vnote.textContent = (st.config && st.config.vision && st.config.vision.text) || '';
     $('#cfgResult').className = 'result ok';
     $('#cfgResult').textContent = st.config.engine === 'llm' ? '已切换到大模型引擎' : '已保存（还没有可用 Key）';
     toast(st.config.asrReady ? '设置已保存，语音可以走转写了' : '设置已保存');
@@ -4055,7 +4780,10 @@ function bind() {
 
   $('#openSettings').onclick = openSettings;
   bindAttach();
+  bindDropFile();
+  bindPasteImage();
   bindWsAttach();
+  bindWsDropFile();
   bindVoice();
   bindWall();
   const rescanBtn = $('#rescan');
@@ -4087,28 +4815,46 @@ function bind() {
 
   $('#addNote').onsubmit = async e => {
     e.preventDefault();
+    const form = e.currentTarget;
+    if (form.dataset.saving) return;
     const title = $('#noteTitle').value.trim();
     const time = $('#noteTime').value;
     if (!title) return toast('写点要记的事', 'bad');
-    if (!time) return toast('选个时间', 'bad');
-    const r = await api('/api/reminders', {
-      method: 'POST',
-      body: {
-        title,
-        dueAt: new Date(time).toISOString(),
-        repeat: $('#noteRepeat').value,
-        leadMinutes: Number($('#noteLead').value || 0)
+    const due = new Date(time);
+    if (!time || !Number.isFinite(+due)) return toast('选个有效的时间', 'bad');
+    const btn = form.querySelector('button[type="submit"]');
+    form.dataset.saving = '1';
+    if (btn) btn.disabled = true;
+    try {
+      const r = await api('/api/reminders', {
+        method: 'POST',
+        body: { title, dueAt: due.toISOString(), repeat: $('#noteRepeat').value, leadMinutes: Number($('#noteLead').value || 0) }
+      });
+      const rem = r?.reminder;
+      if (r?.registered !== true || !rem?.id) return toast('未收到保存确认，请先检查日历。', 'bad');
+      if ($('#noteTitle').value.trim() === title) $('#noteTitle').value = '';
+      if ($('#noteTime').value === time) $('#noteTime').value = '';
+      // 直接使用已提交的记录；不让后续刷新失败把一次成功写入说成失败。
+      const list = S.state.reminders || [];
+      const absorbed = new Set(r.absorbed || []);
+      S.state.reminders = list.filter(x => x.id !== rem.id && !absorbed.has(x.id)).concat([rem]);
+      const savedDay = new Date(rem.dueAt);
+      if (rem.dueAt && Number.isFinite(+savedDay)) {
+        S.cal.y = savedDay.getFullYear();
+        S.cal.m = savedDay.getMonth();
+        S.cal.pick = dayKey(savedDay);
       }
-    });
-    $('#noteTitle').value = '';
-    $('#noteTime').value = '';
-    S.state = await api('/api/state');
-    renderAll();
-    // 同一件事同一个时间不会再多占一行，得说清楚，别让人以为没记上
-    const lead = leadText(Number($('#noteLead').value || 0));
-    if (r && r.duplicate === 'skip') toast('这条已经记着了：' + fmtTime(new Date(time).toISOString()));
-    else if (r && r.duplicate === 'update') toast('同一件事，时间已更新：' + fmtTime(new Date(time).toISOString()));
-    else toast('已登记：' + fmtTime(new Date(time).toISOString()) + ' · ' + lead);
+      renderAll();
+      const when = remWhenText(rem);
+      if (r.duplicate === 'skip') toast('这条已经记着了：' + when);
+      else if (r.duplicate === 'update') toast('同一件事，时间已更新：' + when);
+      else toast('已登记：' + when + ' · ' + leadText(rem.leadMinutes));
+    } catch (err) {
+      toast('日程未确认保存：' + err.message, 'bad');
+    } finally {
+      delete form.dataset.saving;
+      if (btn) btn.disabled = false;
+    }
   };
 
   // 默认时间设为 1 小时后
@@ -4191,10 +4937,13 @@ function renderAsstList() {
     const c = a.counts || {};
     const bits = [];
     if (c.messages) bits.push(c.messages + ' 句对话');
-    if (c.clues) bits.push(c.clues + ' 条线索');
+    // 跟侦探档案页同一个口径：只数还作数的；改口掉的那几条单独说一句
+    if (c.clues) bits.push(c.clues + ' 条线索' + (c.cluesAll > c.clues ? '（另 ' + (c.cluesAll - c.clues) + ' 条已改口）' : ''));
+    const line = esc(bits.length ? bits.join(' · ') : '空白档案');
     return '<div class="ap-item' + (a.active ? ' on' : '') + '" data-id="' + esc(a.id) + '">'
       + '<span class="ap-face sm" style="--h:' + hueOf(a.id) + '">' + esc(asstInitial(a.name)) + '</span>'
-      + '<span class="ap-txt"><b>' + esc(a.name) + '</b><em>' + esc(bits.length ? bits.join(' · ') : '空白档案') + '</em></span>'
+      // title 兜底：万一窗口窄到折行也放不下，悬停还能看全
+      + '<span class="ap-txt"><b title="' + esc(a.name) + '">' + esc(a.name) + '</b><em title="' + line + '">' + line + '</em></span>'
       + (a.builtin ? '<i class="ap-tag">默认</i>' : '')
       + '<button class="ap-ren" data-act="rename" title="改名">✎</button>'
       + (a.builtin ? '' : '<button class="ap-del" data-act="delete" title="删除">×</button>')
@@ -4270,6 +5019,8 @@ function applyState(j) {
     try { localStorage.setItem(ASST_KEY, S.asstId); } catch (_) { }
   }
   S.fired.clear();
+  // 换助手／重新载入＝换了一段对话：翻页的位置也跟着回到最近这一页
+  S.feedShown = FEED_PAGE;
   S.pushSeen.clear();
   S.liveRsn = null;
   S.lastProbe = null;
@@ -4287,6 +5038,12 @@ function applyState(j) {
   renderAll();
   renderServeBox(j.serve || [], j.push || null);
   renderAsst();
+  /*
+   * 模型设置那个弹层里的助手列表也要跟着重画。
+   * 以前它只在"打开弹层"时渲染一次：删掉一个助手之后，状态已经换了，
+   * 弹层里那行还留在那儿，得先点别处、再把弹层关开一次才看得见新样子。
+   */
+  if ($('#asstList')) renderAsstList();
   renderEph();
 }
 
@@ -4473,10 +5230,17 @@ function openAsstPop() {
   if (!pop || !btn) return;
   renderAsstList();
   const r = btn.getBoundingClientRect();
-  pop.style.left = Math.round(Math.max(10, r.left - 8)) + 'px';
-  pop.style.top = Math.round(r.bottom + 8) + 'px';
+  // 先贴着按钮下方摊开；底下放不下就翻到上面，别让最后一个人被屏幕吃掉
   pop.hidden = false;
   pop.classList.add('on');
+  const w = pop.offsetWidth || 300;
+  const h = pop.offsetHeight || 0;
+  const left = Math.round(Math.max(10, Math.min(r.left - 8, window.innerWidth - w - 10)));
+  const below = r.bottom + 8;
+  const top = (h && below + h > window.innerHeight - 8)
+    ? Math.round(Math.max(10, r.top - h - 8)) : Math.round(below);
+  pop.style.left = left + 'px';
+  pop.style.top = top + 'px';
   btn.setAttribute('aria-expanded', 'true');
 }
 
@@ -4509,6 +5273,8 @@ async function init() {
     return;
   }
   applyState(S.state);
+  // 收尾回传那条常驻连接：早开一刻，上一轮没回来的推理下一轮也能补上
+  openLive();
   const params = new URLSearchParams(location.search);
   const initial = location.hash.replace('#', '');
   if (VIEW_META[initial] && initial !== 'chat') switchView(initial);

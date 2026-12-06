@@ -119,11 +119,11 @@ console.log('\n── 4. 他回一句时间：补成日程 ──');
   eq('回答里另给了日子就以他说的为准', ymd(D(r3.reminder.dueAt)), '2026-11-25');
   eq('钟点也跟着改', hm(D(r3.reminder.dueAt)), '08:00');
 
-  // 说的那个点已经过了：挪到第二天，并且说清楚
+  // 说的那个点已经过了：挪到第二天，并且说清楚（说的是"顺延"，意思一样，别漏了那句）
   const p4 = offline.clockAsk('今天下午开会', NOW);
   const r4 = offline.resolvePending(p4, '早上八点', NOW);
   eq('过去了的点挪到第二天', ymd(D(r4.reminder.dueAt)), '2026-11-24');
-  ok('而且明说了挪过', /已经过了，我挪到第二天/.test(r4.line), r4.line);
+  ok('而且明说了挪过', /已经过了[；，][^。]{0,14}第二天/.test(r4.line), r4.line);
 }
 
 console.log('\n── 5. 不接、反悔、换一题 ──');

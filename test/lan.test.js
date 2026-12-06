@@ -65,6 +65,17 @@ async function boot(args, dir) {
   child.stderr.on('data', () => { });
   const deadline = Date.now() + 15000;
   while (Date.now() < deadline && !/地址\s+http:\/\/(127\.0\.0\.1|[\d.]+):(\d+)/.test(out)) await sleep(80);
+  /*
+   * 输出是分块到的：看到"地址"那一行，说明它已经在打印启动信息了，
+   * 但紧跟其后的"口令"经常在下一块里——那时就读，会偶发扑空（同一份代码四次错一次）。
+   * 所以等到它不再增长为止，再交给断言。
+   */
+  let last = '', still = Date.now();
+  while (Date.now() < deadline) {
+    await sleep(40);
+    if (out !== last) { last = out; still = Date.now(); continue; }
+    if (Date.now() - still >= 150) break;
+  }
   const m = /地址\s+http:\/\/(?:127\.0\.0\.1|[\d.]+):(\d+)/.exec(out);
   return { child, out: () => out, port: m ? Number(m[1]) : 0 };
 }

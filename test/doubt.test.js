@@ -216,7 +216,14 @@ console.log('\n八、反问里的日子不能当新时间');
   // 陈述句给了新日子：那是纠正，不是质疑
   eq('「你搞错了吧，我周四就走了」交给纠错', doubt.isDoubt('你搞错了吧，我周四就走了'), false);
   const fix = correct.plan('你搞错了吧，我周四就走了', st, NOW);
-  eq('纠错层确实把它挪走', fix && fix.acts[0] && fix.acts[0].op, 'move');
+  ok('纠错层确实接住了这句（不是质疑）', fix && fix.kind === 'schedule', fix && fix.line);
+  /*
+   * 他说的"周四"就是今天，而今天已经过完了：不硬把日程挪到一个过去的时刻，
+   * 而是当场说清"那个时间已经过了"。把过去的点写进日历，比不动更糟。
+   */
+  const moved = (fix && fix.acts || []).filter(a => a.op === 'move');
+  ok('不把日程挪到一个已经过去的点', moved.every(a => +new Date(a.patch.dueAt) > +NOW), moved);
+  ok('挪不动就明说是时间过了，不装没听见', /已经过了/.test(String(fix && fix.line)), fix && fix.line);
 }
 
 /* ================================================================== */
